@@ -1,29 +1,105 @@
 import { coreSkillsFor } from './skillProfiles.mjs';
-import { questionRevision } from './questionBank.mjs';
+import { assessmentRevision, questionRevision } from './questionBank.mjs';
+import { ALGORITHM_VERSION, answerEvidenceType, scoreAnswer } from './soupEngine.mjs';
 
-const contexts = (answers) => new Set(answers.map((answer) => answer.skillContext));
+const contexts = (answers) => new Set(answers.map((answer) => answer.skillContext).filter(Boolean));
+const evidenceType = (answer) => {
+    if (answer.skipped) return 'skipped';
+    if (answer.evidenceType) return answer.evidenceType;
+    if (answer.score === 1) return 'full';
+    if (answer.score === 0.5) return 'partial';
+    return answer.score === 0 ? 'wrong' : 'mixed';
+};
+const isNegative = (answer) => ['wrong', 'mixed'].includes(evidenceType(answer));
+const fullAnswers = (answers) => answers.filter((answer) => evidenceType(answer) === 'full');
 
-export function skillStatus(answers) {
-    const observed = answers.filter((answer) => !answer.skipped);
-    const full = observed.filter((answer) => answer.score === 1);
-    const wrong = observed.filter((answer) => answer.score === 0);
-    // A mixed Medium contains an incorrect choice. It interrupts confirmation,
-    // but only a zero-score answer counts toward a repeated gap.
-    const lastError = observed.findLastIndex((answer) => answer.score < 0.5);
-    const cleanFull = observed.slice(lastError + 1).filter((answer) => answer.score === 1);
-    const applied = cleanFull.filter((answer) => answer.skillApplied);
-    const anchored = cleanFull.some((answer) => answer.difficulty === 'medium');
-    if (contexts(cleanFull).size >= 2 && applied.length && (anchored || contexts(applied).size >= 2)) return 'confirmed';
-    if (!full.length && contexts(wrong).size >= 2) return 'gap';
-    if (wrong.length || observed.some((answer) => answer.score < 1)) return 'review';
-    return full.length ? 'provisional' : 'unseen';
+export function observedResponse(question, selected, skipped) {
+    return {
+        selected: skipped ? [] : [...selected], skipped,
+        score: skipped ? null : scoreAnswer(question, selected),
+        evidenceType: answerEvidenceType(question, selected, skipped),
+        misconceptionSignals: skipped ? [] : selected.map((id) => question.misconceptionIds?.[id]).filter(Boolean),
+        testsMisconceptions: [...new Set(Object.values(question.misconceptionIds ?? {}))],
+    };
 }
 
-export function skillEvidenceFor(technology, topic, answers) {
+export function skillAssessment(answers, version = ALGORITHM_VERSION) {
+    const observed = answers.filter((answer) => !answer.skipped);
+    const legacy = version === 4;
+    const full = fullAnswers(observed);
+    const lastError = observed.findLastIndex(legacy ? (answer) => answer.score < 0.5 : isNegative);
+    const supporting = fullAnswers(observed.slice(lastError + 1));
+    const applied = supporting.filter((answer) => answer.skillApplied);
+    const anchored = supporting.some((answer) => answer.difficulty === 'medium');
+    const confirmed = contexts(supporting).size >= 2 && applied.length && (anchored || contexts(applied).size >= 2);
+    const lastFull = observed.findLastIndex((answer) => evidenceType(answer) === 'full');
+    const wrong = observed.slice(lastFull + 1).filter((answer) => legacy ? answer.score === 0 : evidenceType(answer) === 'wrong');
+    const gap = (!legacy || !full.length) && contexts(wrong).size >= (full.length ? 3 : 2);
+    const status = confirmed ? 'confirmed' : gap ? 'gap' : observed.some((answer) => answer.score < 1) ? 'review'
+        : full.length ? 'provisional' : 'unseen';
+    const signals = new Map();
+    for (const answer of observed) {
+        if (evidenceType(answer) === 'full') {
+            for (const id of answer.testsMisconceptions ?? []) signals.delete(id);
+        }
+        for (const id of answer.misconceptionSignals ?? []) {
+            if (!signals.has(id)) signals.set(id, new Set());
+            if (answer.skillContext) signals.get(id).add(answer.skillContext);
+        }
+    }
+    const last = observed.at(-1);
+    const time = (row) => Number.isFinite(row?.timestamp) ? row.timestamp : Date.parse(row?.timestamp);
+    return {
+        status, assessedContexts: contexts(observed).size, fullAnswers: full.length,
+        supportingContexts: contexts(supporting).size, appliedContexts: contexts(applied).size,
+        recentWrongContexts: contexts(wrong).size, conflicting: !confirmed && full.length > 0 && lastError !== -1,
+        lastCheckedAt: Number.isFinite(time(last)) ? time(last) : null,
+        latestNegativeAt: Number.isFinite(time(observed[lastError])) ? time(observed[lastError]) : null,
+        misconceptions: [...signals].map(([id, evidence]) => ({ id, contexts: evidence.size })),
+    };
+}
+
+export function skillStatus(answers) {
+    return skillAssessment(answers).status;
+}
+
+export function skillEvidenceFor(technology, topic, answers, version) {
     return coreSkillsFor(technology, topic.slug).map(({ id, label }) => {
         const evidence = answers.filter((answer) => answer.slug === topic.slug && answer.coreSkillId === id);
-        return { id, label, status: skillStatus(evidence), evidence };
+        const assessment = skillAssessment(evidence, version);
+        return { id, label, status: assessment.status, assessment, evidence };
     });
+}
+
+export const QUESTION_PRIORITY = {
+    replaceSkip: 6, rewindToEasy: 5, deepen: 4, openSkill: 3, resolve: 2, corroborate: 1, supplemental: 0,
+};
+
+export function preferredQuestions(candidates, evidence) {
+    const observed = evidence.filter((answer) => !answer.skipped);
+    const supporting = fullAnswers(observed.slice(observed.findLastIndex(isNegative) + 1));
+    const supported = contexts(supporting);
+    const eligible = candidates.filter((question) => !supported.has(question.skillContext));
+    const applied = supporting.some((answer) => answer.skillApplied);
+    const anchor = supporting.some((answer) => answer.difficulty === 'medium');
+    const before = contexts(observed);
+    const testedActivities = new Set(supporting.map((answer) => answer.skillActivity));
+    const signals = new Set(skillAssessment(observed).misconceptions.map(({ id }) => id));
+    const ranks = (q) => [
+        Number(!before.has(q.skillContext)),
+        Number(q.difficulty !== 'easy'),
+        Number(Object.values(q.misconceptionIds ?? {}).some((id) => signals.has(id))),
+        Number(applied && !anchor ? q.difficulty === 'medium' : q.skillApplied === !applied),
+        Number(!testedActivities.has(q.skillActivity)),
+    ];
+    const compare = (a, b) => {
+        const left = ranks(a);
+        const right = ranks(b);
+        for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return right[i] - left[i];
+        return 0;
+    };
+    eligible.sort(compare);
+    return eligible.length ? eligible.filter((question) => compare(question, eligible[0]) === 0) : [];
 }
 
 export function selectSkillQuestion(technology, topic, answers, available, random) {
@@ -34,46 +110,39 @@ export function selectSkillQuestion(technology, topic, answers, available, rando
         const options = available.filter((q) => q.difficulty === 'medium' && (!first || q.coreSkillId === first.id));
         const ruleChecks = options.filter((q) => !q.skillApplied);
         const pool = ruleChecks.length ? ruleChecks : options;
-        return pool.length ? { question: pool[Math.floor(random() * pool.length)], priority: 0 } : null;
+        return pool.length ? { question: pool[Math.floor(random() * pool.length)], priority: QUESTION_PRIORITY.openSkill } : null;
     }
 
     const choices = [];
     for (const [index, skill] of skills.entries()) {
         if (skill.status === 'confirmed' || skill.status === 'gap') continue;
         const candidates = available.filter((q) => q.coreSkillId === skill.id);
-        const observed = skill.evidence.filter((answer) => !answer.skipped);
-        const observedContexts = contexts(observed.filter((answer) => answer.score === 0 || answer.score === 1));
-        const distinct = candidates.filter((q) => !observedContexts.has(q.skillContext));
-        const hasAppliedFull = observed.some((answer) => answer.score === 1 && answer.skillApplied);
-        const firstFailedMedium = skill.evidence.length === 1 && observed.length === 1 &&
-            observed[0].difficulty === 'medium' && observed[0].score < 1;
+        const first = skill.evidence[0];
+        const weakMedium = skill.evidence.length === 1 && !first.skipped && first.difficulty === 'medium' && first.score < 1;
         const easy = candidates.filter((q) => q.difficulty === 'easy');
-        // The first weak Medium can get a simpler prerequisite probe, even when
-        // that probe shares the same rule context. Its evidence stays dependent.
-        if (firstFailedMedium && easy.length) {
-            choices.push({ pool: easy, priority: 45, index });
-            continue;
-        }
-        if (!distinct.length) continue;
-        const opening = !skill.evidence.length;
-        const substantive = distinct.filter((q) => q.difficulty !== 'easy');
-        const eligible = substantive.length ? substantive : distinct;
-        const preferred = eligible.filter((q) => opening ? q.difficulty === 'medium' : q.skillApplied !== hasAppliedFull);
-        // Give both core skills a first observation, then spend remaining slots
-        // on independent checks. A last skipped item gets a same-skill replacement.
-        let priority = opening ? 40 : skill.status === 'review' ? 30 : 25;
-        const skippedAgain = skill.evidence.at(-2)?.skipped;
-        if (last.skipped && last.coreSkillId === skill.id && !skippedAgain) priority = 50;
-        if (answers.length === 1 && last.score === 1 && last.coreSkillId === skill.id && preferred.length) priority = 42;
-        choices.push({ pool: preferred.length ? preferred : eligible, priority, index });
+        const opening = !first;
+        const openingOptions = candidates.filter((q) => q.difficulty === 'medium');
+        const tested = contexts(skill.evidence.filter((answer) => !answer.skipped));
+        const fresh = candidates.filter((question) => !tested.has(question.skillContext));
+        const pool = weakMedium && easy.length ? easy :
+            opening && openingOptions.length ? openingOptions : preferredQuestions(fresh, skill.evidence);
+        if (!pool.length) continue;
+        let priority = opening ? QUESTION_PRIORITY.openSkill :
+            skill.status === 'review' ? QUESTION_PRIORITY.resolve : QUESTION_PRIORITY.corroborate;
+        if (weakMedium && easy.length) priority = QUESTION_PRIORITY.rewindToEasy;
+        if (answers.length === 1 && last.score === 1 && last.coreSkillId === skill.id) priority = QUESTION_PRIORITY.deepen;
+        if (last.skipped && last.coreSkillId === skill.id && !skill.evidence.at(-2)?.skipped) priority = QUESTION_PRIORITY.replaceSkip;
+        choices.push({ pool, priority, index, opening });
     }
-    choices.sort((a, b) => b.priority - a.priority || a.index - b.index);
-    const best = choices[0];
+    const unopened = choices.filter((choice) => choice.opening);
+    const eligible = unopened.length && unopened.length >= 5 - answers.length ? unopened : choices;
+    eligible.sort((a, b) => b.priority - a.priority || a.index - b.index);
+    const best = eligible[0];
     if (best) return { question: best.pool[Math.floor(random() * best.pool.length)], priority: best.priority };
     if (answers.length >= 5 || answers.some((answer) => !answer.coreSkillId) ||
         !skills.length || !skills.every((skill) => skill.status === 'confirmed')) return null;
     const supplemental = available.filter((q) => !q.coreSkillId && q.difficulty !== 'easy');
-    return supplemental.length ? { question: supplemental[Math.floor(random() * supplemental.length)], priority: 0 } : null;
+    return supplemental.length ? { question: supplemental[Math.floor(random() * supplemental.length)], priority: QUESTION_PRIORITY.supplemental } : null;
 }
 
 function topicRecommendation(skills) {
@@ -82,18 +151,21 @@ function topicRecommendation(skills) {
     return 'skip-core';
 }
 
-export function summarizeSkillTopic(technology, topic, answers, questionIndex) {
+export function summarizeSkillTopic(technology, topic, answers, questionIndex, version = ALGORITHM_VERSION) {
     const topicAnswers = answers.filter((answer) => answer.slug === topic.slug);
     const describe = (answer) => {
         const question = questionIndex.get(answer.id);
         return {
             templateId: answer.templateId, prompt: question?.prompt ?? '', revision: questionRevision(question),
-            ...(question?.parameters?.font && { parameters: question.parameters }),
+            ...(version >= ALGORITHM_VERSION && {
+                assessmentRevision: assessmentRevision(question), selected: answer.selected, timestamp: answer.timestamp,
+            }),
+            ...(Object.keys(question?.parameters ?? {}).length && { parameters: question.parameters }),
             skipped: answer.skipped, score: answer.score,
         };
     };
-    const skills = skillEvidenceFor(technology, topic, topicAnswers).map(({ evidence, ...skill }) => ({
-        ...skill,
+    const skills = skillEvidenceFor(technology, topic, topicAnswers, version).map(({ evidence, assessment, ...skill }) => ({
+        ...skill, ...(version >= ALGORITHM_VERSION && { assessment }),
         evidence: evidence.map((answer) => ({
             ...describe(answer), applied: answer.skillApplied, difficulty: answer.difficulty,
         })),

@@ -5,7 +5,10 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'vite';
+import { ALGORITHM_VERSION } from '../soupEngine.mjs';
+import { savedKey } from '../attemptPolicy.mjs';
 
+const currentKey = (kind, technology) => JSON.stringify(savedKey(kind, technology, ALGORITHM_VERSION));
 const chromePath = process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const profile = await mkdtemp(join(tmpdir(), 'soup-chrome-'));
 const shots = await mkdtemp(join(tmpdir(), 'soup-visual-'));
@@ -55,13 +58,12 @@ async function click(selector) {
 }
 async function waitForAttemptWrites(technology) {
     await evaluate(`navigator.locks.request(${JSON.stringify('soup-attempt-' + technology)}, () => {})`);
-    const key = JSON.stringify('soup-v4-session-' + technology);
+    const key = currentKey('session', technology);
     if (await evaluate(`Boolean(JSON.parse(localStorage.getItem(${key}))?.completedAt)`)) await waitFor('.result-card');
 }
 
 async function verifyJavaScript(width, port) {
-    const key = 'soup-v4-session-javascript';
-    const snapshot = `JSON.parse(localStorage.getItem(${JSON.stringify(key)}))`;
+    const snapshot = `JSON.parse(localStorage.getItem(${currentKey('session', 'javascript')}))`;
     const submit = async () => {
         const code = await evaluate(`(() => {
             const state = ${snapshot};
@@ -77,6 +79,13 @@ async function verifyJavaScript(width, port) {
     };
     await submit();
     const saved = await evaluate(snapshot);
+    await click('[data-action=back]');
+    assert.equal(await evaluate('document.querySelector("fieldset.options").disabled'), true);
+    assert.equal(await evaluate('document.querySelector("[data-action=answer]").textContent'), 'Далі');
+    await click('[data-action=answer]');
+    await waitForAttemptWrites('javascript');
+    assert.deepEqual((await evaluate(snapshot)).answers, saved.answers, 'revisiting a submitted question cannot change its evidence');
+    const beforeReload = await evaluate(snapshot);
     await send('Page.navigate', { url: `http://127.0.0.1:${port}/` });
     await waitFor('.hero');
     await click('[data-action=technologies]');
@@ -84,7 +93,7 @@ async function verifyJavaScript(width, port) {
     await waitFor('[data-action=resume]');
     await click('[data-action=resume]');
     await waitFor('.question-card');
-    assert.deepEqual(await evaluate(snapshot), saved, 'resume preserves the issued JavaScript question');
+    assert.deepEqual(await evaluate(snapshot), beforeReload, 'resume preserves the issued JavaScript question');
     let sawCode = false;
     for (let issued = 1; issued < 89 && !await evaluate('Boolean(document.querySelector(".skill-report"))'); issued++) {
         if (!sawCode && await evaluate('Boolean(document.querySelector(".question-layout-code"))')) {
@@ -94,9 +103,27 @@ async function verifyJavaScript(width, port) {
         await submit();
     }
     assert.ok(sawCode, 'JavaScript issued a question with code');
-    const result = await evaluate(`JSON.parse(localStorage.getItem('soup-v4-result-javascript'))`);
+    const result = await evaluate(`JSON.parse(localStorage.getItem(${currentKey('result', 'javascript')}))`);
     assert.deepEqual([result.confirmedSkills, result.readyTopics, result.topics.length], [34, 17, 17]);
     await capture('javascript-result', width);
+    const outcome = '[data-outcome="javascript/js-arrays/filter"]';
+    const recheck = outcome + ' [data-mode=retention]';
+    await click(outcome + ' summary');
+    await click(recheck);
+    await waitFor('.followup-heading');
+    const first = await evaluate('document.querySelector(".followup-heading").textContent');
+    await click('[data-action=followup-result]');
+    await click(recheck);
+    await waitFor('.followup-heading');
+    assert.equal(await evaluate('document.querySelector(".followup-heading").textContent'), first, 'issued recheck resumes unchanged');
+    await submitCorrectFollowup();
+    await click(recheck);
+    await waitFor('.followup-heading');
+    await submitCorrectFollowup();
+    await waitFor(outcome + ' .recheck-history');
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(outcome + ' > summary b')}).textContent`), 'Підтверджено');
+    assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem(${currentKey('result', 'javascript')}))`), result);
+    await capture('javascript-recheck', width);
 }
 
 async function verifyStaleDocument() {
@@ -122,7 +149,7 @@ async function verifyStaleDocument() {
         option.click();
         await navigator.locks.request('soup-attempt-css', () => {});
         const warning = await find('[data-storage-warning]');
-        const count = JSON.parse(localStorage.getItem('soup-v4-session-css')).answers.length;
+        const count = JSON.parse(localStorage.getItem(${currentKey('session', 'css')})).answers.length;
         if (count !== 1 || !warning.textContent.includes('іншій вкладці')) throw new Error('Stale draft was not rejected');
         frame.remove();
     })()`);
@@ -130,8 +157,11 @@ async function verifyStaleDocument() {
 async function submitCorrectFollowup() {
     await evaluate(`(() => {
         const answers = [...document.querySelectorAll('input[name=answer]')];
-        const records = Object.keys(localStorage).filter((key) => key.includes('-followup-'))
-            .map((key) => JSON.parse(localStorage.getItem(key)));
+        const records = Object.keys(localStorage).flatMap((key) => {
+            if (key.includes('-followup-')) return [JSON.parse(localStorage.getItem(key))];
+            if (key.includes('-rechecks-')) return JSON.parse(localStorage.getItem(key)).flatMap((round) => round.items);
+            return [];
+        });
         const record = records.find(({ question, response }) =>
             !response && question.options.some(({ id }) => answers.some((input) => input.value === id)));
         if (!record) throw new Error('Pending follow-up snapshot not found');
@@ -183,6 +213,8 @@ async function verifyPractice(width, port) {
     await waitFor('#practice-source');
     const frozen = await evaluate('JSON.parse(localStorage.getItem("soup-practice-1-pilot-assignment")).prediction');
     assert.deepEqual([frozen.theory, frozen.decision], ['skip', 'defer']);
+    assert.match(frozen.audit.bank, /^[a-f0-9]{64}$/);
+    assert.ok(frozen.audit.answerCount > 0);
     await click('[data-action="practice-back"]');
     await click(detail + ' [data-action="open-practice"]');
     const importReview = `(different) => {
@@ -476,16 +508,16 @@ try {
                 await click('[data-action="technologies"]');
                 await click(`[data-tech="${technology}"]`);
                 await capture(`${technology}-topics`, width);
-                if (technology === 'react' && width === 1280) await evaluate('Math.random = () => 0.65');
+                if (technology === 'react' && width === 1280) await evaluate('crypto.randomUUID = () => "00000001-0000-4000-8000-000000000000"');
                 await click('[data-action="begin-test"]');
                 await waitFor('.question-card');
                 await capture(`${technology}-question`, width);
                 if (technology === 'javascript' && width === 320) await verifyJavaScript(width, port);
                 if (technology === 'react' && width === 1280) {
-                    const jsState = await evaluate('localStorage.getItem("soup-v4-session-javascript")');
+                    const jsState = await evaluate(`localStorage.getItem(${currentKey('session', 'javascript')})`);
                     for (let step = 0; step < 90 && !await evaluate('Boolean(document.querySelector(".skill-report"))'); step++) {
                         await evaluate(`(() => {
-                            const state = JSON.parse(localStorage.getItem('soup-v4-session-react'));
+                            const state = JSON.parse(localStorage.getItem(${currentKey('session', 'react')}));
                             const question = state.queue[state.questionIndex];
                             const ids = question.templateId === 'react-use-effect-hard-3'
                                 ? [question.options.find(({ id }) => !question.correctIds.includes(id)).id]
@@ -511,7 +543,8 @@ try {
                     await waitFor('.followup-heading');
                     assert.match(await evaluate('document.querySelector(".progress-row").textContent'), /React/);
                     await submitCorrectFollowup();
-                    assert.equal(await evaluate('localStorage.getItem("soup-v4-session-javascript")'), jsState);
+                    assert.equal(await evaluate(`localStorage.getItem(${currentKey('session', 'javascript')})`), jsState);
+                    await evaluate('delete crypto.randomUUID');
                 }
             }
             if (width === 1280) {

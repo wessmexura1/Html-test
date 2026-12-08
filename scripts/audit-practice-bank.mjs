@@ -14,9 +14,9 @@ import javascript from '../jsQuestionData.mjs';
 // editorial review rather than silently inheriting the old approval.
 const reviewedSnapshots = {
     'html/forms': 'eb91d8139d997b3ed4cc176ab40ef4b894c0693f061c8b21d57b43bec3d78506',
-    'css/box-model': '72a1e1dd5ed6966db50d6834f6c9bcefaaaa37bc83cd8732cccc79bf73447694',
-    'javascript/js-arrays': '33eed36728469fc63bd067a6c207c193b1614a2608deda8fc962e5fb4e1a1cf6',
-    'react/use-effect': 'e23c03ce3b36151d10074df75ec7356b0d56400bac331c09ddd19c2a1ce25017',
+    'css/box-model': 'adfbaf695d4d0f77d8d78effaa05b9ecd77b6c912187e1a53b3bbe3109dd2d01',
+    'javascript/js-arrays': '88e32985e40ee902e74d71854f2b2cd5dd1c09015da65721ca9f7b7683cb648f',
+    'react/use-effect': '25a53468595d8ad99a203baef2c314a7ca8c9015d283abb78ea953184a162be1',
     'git/git-commands': 'ed00b32c41ca86610a8dbd6cf5f5e8e9e725f91930ff572d8f9b755ca414ac98',
 };
 

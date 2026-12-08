@@ -8,6 +8,7 @@ import { DiagnosticSession } from '../diagnosticSession.mjs';
 import { makeBank } from '../questionBank.mjs';
 
 const technologies = { html, css, git, react, javascript };
+const cohortSize = process.argv.includes('--quick') ? 20 : 100;
 function seededRandom(seed) {
     let value = seed >>> 0;
     return () => ((value = (Math.imul(value, 1664525) + 1013904223) >>> 0) / 2 ** 32);
@@ -23,16 +24,20 @@ function run(key, data, seed, strategy) {
     const session = new DiagnosticSession({ key, data }, { random: seededRandom(seed) });
     const draw = seededRandom(seed + 100_003);
     const learned = new Map();
+    const missing = session.current?.coreSkillId;
+    const missingTopic = session.current?.slug;
     while (session.current) {
         const question = session.current;
         if (!learned.has(question.slug) && question.coreSkillId) learned.set(question.slug, question.coreSkillId);
         const belongsToOtherSkill = question.coreSkillId !== learned.get(question.slug);
         const wrong = question.options.find((option) => !question.correctIds.includes(option.id));
-        const skip = strategy === 'skipped' || (strategy === 'one-skill-skip' && belongsToOtherSkill);
+        const noisy = strategy === 'strong-with-lapses' ? draw() : 1;
+        const lacksSkill = strategy === 'one-known-gap' && question.slug === missingTopic && question.coreSkillId === missing;
+        const skip = strategy === 'skipped' || (strategy === 'one-skill-skip' && belongsToOtherSkill) || noisy < 0.05;
         let selected = question.correctIds;
-        if (strategy === 'wrong' || (strategy === 'one-skill-error' && belongsToOtherSkill)) selected = [wrong.id];
+        if (strategy === 'wrong' || (strategy === 'one-skill-error' && belongsToOtherSkill) || lacksSkill || noisy < 0.1) selected = [wrong.id];
         if (strategy === 'partial') selected = question.correctIds.slice(0, 1);
-        if (strategy === 'guess-one' || strategy === 'guess-pair') {
+        if (strategy === 'guess-one' || strategy === 'guess-pair' || (strategy === 'theory-strong' && question.skillApplied)) {
             const limit = strategy === 'guess-one' ? 1 : question.correctIds.length;
             selected = randomOptions(question.options, draw).slice(0, limit).map((option) => option.id);
         }
@@ -46,6 +51,7 @@ function run(key, data, seed, strategy) {
 
     const result = session.result();
     const skills = result.topics.flatMap((topic) => topic.skills);
+    const missingStatus = result.topics.find((topic) => topic.slug === missingTopic)?.skills.find((skill) => skill.id === missing)?.status;
     return {
         questions: session.state.answers.length,
         readyTopics: result.readyTopics,
@@ -54,6 +60,24 @@ function run(key, data, seed, strategy) {
         provisionalSkills: skills.filter((skill) => skill.status === 'provisional').length,
         skillsToStudy: skills.filter((skill) => skill.status === 'gap').length,
         unseenSkills: skills.filter((skill) => skill.status === 'unseen').length,
+        reviewSkills: skills.filter((skill) => skill.status === 'review').length,
+        missingStatus: strategy === 'one-known-gap' ? missingStatus : null,
+    };
+}
+
+function cohort(key, data, strategy) {
+    const runs = Array.from({ length: cohortSize }, (_, seed) => run(key, data, seed + 1, strategy));
+    const mean = (field) => runs.reduce((sum, result) => sum + result[field], 0) / runs.length;
+    return {
+        runs: runs.length,
+        meanQuestions: mean('questions'),
+        meanReadyTopics: mean('readyTopics'),
+        gaps: runs.reduce((sum, result) => sum + result.skillsToStudy, 0),
+        unresolved: runs.reduce((sum, result) => sum + result.reviewSkills + result.provisionalSkills + result.unseenSkills, 0),
+        ...(strategy === 'one-known-gap' && {
+            targetResults: Object.fromEntries(['confirmed', 'gap', 'provisional', 'review', 'unseen'].map((status) =>
+                [status, runs.filter((result) => result.missingStatus === status).length])),
+        }),
     };
 }
 
@@ -63,7 +87,7 @@ const stats = Object.fromEntries(Object.entries(technologies).map(([key, data]) 
     const deterministic = Object.fromEntries(['wrong', 'skipped', 'partial', 'one-skill-skip', 'one-skill-error']
         .map((strategy) => [strategy, run(key, data, 1, strategy)]));
     const heuristic = Object.fromEntries(['guess-one', 'guess-pair', 'longest'].map((strategy) => {
-        const trials = Array.from({ length: 100 }, (_, seed) => run(key, data, seed + 1, strategy));
+        const trials = Array.from({ length: cohortSize }, (_, seed) => run(key, data, seed + 1, strategy));
         const skips = trials.flatMap((result) => result.recommendedSkips);
         return [strategy, {
             trials: trials.length,
@@ -83,6 +107,8 @@ const stats = Object.fromEntries(Object.entries(technologies).map(([key, data]) 
         },
         deterministic,
         heuristic,
+        synthetic: Object.fromEntries(['one-known-gap', 'strong-with-lapses', 'theory-strong']
+            .map((strategy) => [strategy, cohort(key, data, strategy)])),
     }];
 }));
 console.log(JSON.stringify(stats, null, 2));

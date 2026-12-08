@@ -42,6 +42,8 @@ test('practical failure redirects only the relevant skill and an unclear criteri
     assert.deepEqual(result.theoryTargets, ['filter']);
     assert.deepEqual(result.studyTargets, ['map']);
     assert.deepEqual(result.failed.map(({ id }) => id), [topicId + '/map']);
+    assert.deepEqual(result.disagreements, [topicId + '/filter', topicId + '/map']);
+    assert.equal(result.practical[topicId + '/filter'].state, 'pass');
     const unclear = createReview(submission, 'assessor-a', criterionRatings({ copy: 'unscorable' }));
     assert.equal(practiceDecision(topic(), { attemptId, submission, review: unclear }, attemptId).decision, 'defer');
 });
@@ -92,6 +94,8 @@ test('blinded benchmark analysis separates false skip, unnecessary study and mis
     assert.deepEqual(result.withPractice.falseSkip.missingBounds, [0.5, 1]);
     assert.equal(result.withPractice.unnecessaryStudy.proportion, 1);
     assert.equal(result.theoryOnly.falseSkip.proportion, 0.5);
+    assert.deepEqual(result.theoryOnly.coverage, { decided: 4, total: 4, proportion: 1 });
+    assert.deepEqual(result.withPractice.coverage, { decided: 3, total: 4, proportion: 0.75 });
     assert.equal(result.unnecessaryStudyBySkill.withPractice.map.proportion, 1);
     assert.equal(result.benchmark['awaiting-reviews'], 1);
     assert.equal(result.reviewerPairAgreement.compared, 12);
@@ -99,6 +103,22 @@ test('blinded benchmark analysis separates false skip, unnecessary study and mis
     assert.equal(output.topics['html/forms'].withPractice.falseSkip.proportion, null);
     assert.equal(validPrediction({ ...plans[2], participantId: [plans[2].participantId] }), false);
     assert.throws(() => analyzePilot([plans[0], { ...plans[2], participantId: plans[0].participantId }], []), /Conflicting assignment/);
+});
+
+test('pilot forecasts preserve timing and reject pooled comparisons across instruments', () => {
+    const edition = {
+        bank: 'a'.repeat(64), profiles: 'b'.repeat(64), primaryVersion: 5,
+        answerCount: 72, durationMs: 1_570_000, seed: 315,
+    };
+    const first = freezePrediction(topicId, {
+        theory: 'skip', decision: 'defer', theoryTargets: [], studyTargets: [],
+    }, { id: uid(31), participantId: uid(131) }, edition);
+    assert.ok(first.audit.recordedAt);
+    const output = analyzePilot([first], []).topics[topicId];
+    assert.deepEqual(output.diagnosticWorkload.questions, { count: 1, mean: 72 });
+    assert.deepEqual(output.withPractice.coverage, { decided: 0, total: 1, proportion: 0 });
+    const second = { ...first, id: uid(32), participantId: uid(132), audit: { ...first.audit, bank: 'c'.repeat(64) } };
+    assert.throws(() => analyzePilot([first, second], []), /Incompatible diagnostic editions/);
 });
 
 test('disagreement waits for an independent rating and absence of evidence is not failure', () => {

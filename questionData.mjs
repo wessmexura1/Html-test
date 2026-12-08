@@ -1264,62 +1264,70 @@ function formatHtmlCode(source) {
         return output;
     }).join('\n');
 }
-const make = (slug, name, description, facts) => ({
-    slug,
-    name,
-    description,
-    easy: facts.map((f, i) => {
-        const exact = specificEasy[slug]?.[i];
-        if (exact) return [exact[0], exact.slice(1), [0]];
-        const wrong = easyWrong[slug].filter((value) => value !== f[1]);
-        const [prompt, lead] = easyPrompts[slug][i];
-        return one(
-            prompt,
-            `${lead} ${f[1]}.`,
-            wrong.slice(0, 3).map((value) => `${lead} ${value}.`),
-        );
-    }),
-    medium: facts.map((f, i) => {
-        const audited = auditedMedium[slug]?.[i];
-        if (audited) return [audited[0], audited.slice(1), [0, 1]];
-        const exact = specificMedium[slug]?.[i];
-        if (exact) return [exact[0], exact.slice(1), [0, 1]];
-        if (slug === "basics" && i === 0)
-            return [
-                "Яку роль має <!doctype html> у HTML?",
-                [
-                    "Повідомляє браузеру, що документ потрібно обробляти у стандартному режимі HTML.",
-                    mediumWrong.basics[0],
-                    mediumWrong.basics[1],
-                    "Допомагає браузеру не переходити в застарілий режим сумісності Quirks Mode.",
-                    mediumWrong.basics[2],
-                ],
-                [0, 3],
-            ];
-        return two(`Яку роль має ${f[1]} у HTML?`, f[2], f[3], [
-            mediumWrong[slug][i],
-            mediumWrong[slug][(i + 1) % 5],
-            mediumWrong[slug][(i + 2) % 5],
-        ]);
-    }),
-    hard: facts.map((f, i) => {
-        const item = specificHard[slug]?.[i];
-        if (item)
-            return typeof item[2] === "string"
-                ? [hardPrompts[slug]?.[i] || item[0], auditedHardOptions[slug]?.[i] || item[1], [0], formatHtmlCode(auditedHardCode[slug]?.[i] || item[2])]
-                : auditedTheoryHard[slug]?.[i] || item;
-        return slug === "basics" || slug === "text"
-            ? [
-                  `Які два твердження про ${f[0]} правильні?`,
-                  [f[5], f[6], f[7], f[8], facts[(i + 1) % 5][5], facts[(i + 2) % 5][6]],
-                  [0, 1],
-              ]
-            : code(`Як браузер обробить ${f[0]} у цьому коді?`, f[5], [f[6], f[7], f[8]], f[9]);
-    }),
-});
+const make = (slug, name, description, facts) => {
+    const byKey = new Map(facts.map(([slot, ...fact]) => [slot, fact]));
+    if (byKey.size !== facts.length) throw new Error('Duplicate HTML fact key: ' + slug);
+    const items = (build) => [...byKey].map(([slot, fact]) => {
+        const [prompt, options, correct, code, meta] = build(fact, slot);
+        return [prompt, options, correct, code, { ...meta, slot }];
+    });
+    return {
+        slug,
+        name,
+        description,
+        easy: items((f, i) => {
+            const exact = specificEasy[slug]?.[i];
+            if (exact) return [exact[0], exact.slice(1), [0]];
+            const wrong = easyWrong[slug].filter((value) => value !== f[1]);
+            const [prompt, lead] = easyPrompts[slug][i];
+            return one(
+                prompt,
+                `${lead} ${f[1]}.`,
+                wrong.slice(0, 3).map((value) => `${lead} ${value}.`),
+            );
+        }),
+        medium: items((f, i) => {
+            const audited = auditedMedium[slug]?.[i];
+            if (audited) return [audited[0], audited.slice(1), [0, 1]];
+            const exact = specificMedium[slug]?.[i];
+            if (exact) return [exact[0], exact.slice(1), [0, 1]];
+            if (slug === "basics" && i === 0)
+                return [
+                    "Яку роль має <!doctype html> у HTML?",
+                    [
+                        "Повідомляє браузеру, що документ потрібно обробляти у стандартному режимі HTML.",
+                        mediumWrong.basics[0],
+                        mediumWrong.basics[1],
+                        "Допомагає браузеру не переходити в застарілий режим сумісності Quirks Mode.",
+                        mediumWrong.basics[2],
+                    ],
+                    [0, 3],
+                ];
+            return two(`Яку роль має ${f[1]} у HTML?`, f[2], f[3], [
+                mediumWrong[slug][i],
+                mediumWrong[slug][(i + 1) % 5],
+                mediumWrong[slug][(i + 2) % 5],
+            ]);
+        }),
+        hard: items((f, i) => {
+            const item = specificHard[slug]?.[i];
+            if (item)
+                return typeof item[2] === "string"
+                    ? [hardPrompts[slug]?.[i] || item[0], auditedHardOptions[slug]?.[i] || item[1], [0], formatHtmlCode(auditedHardCode[slug]?.[i] || item[2])]
+                    : auditedTheoryHard[slug]?.[i] || item;
+            return slug === "basics" || slug === "text"
+                ? [
+                      `Які два твердження про ${f[0]} правильні?`,
+                      [f[5], f[6], f[7], f[8], byKey.get((i + 1) % 5)[5], byKey.get((i + 2) % 5)[6]],
+                      [0, 1],
+                  ]
+                : code(`Як браузер обробить ${f[0]} у цьому коді?`, f[5], [f[6], f[7], f[8]], f[9]);
+        }),
+    };
+};
 const topics = [
     make("basics", "Основи HTML", "Структура документа, елементи та атрибути", [
-        [
+        [0,
             "DOCTYPE",
             "<!doctype html>",
             "DOCTYPE вказує режим стандартного HTML",
@@ -1330,7 +1338,7 @@ const topics = [
             "створюється CSS-документ",
             '<!doctype html><html lang="uk"><body>Вміст</body></html>',
         ],
-        [
+        [1,
             "кореневий елемент",
             "<html>",
             "html є коренем документа",
@@ -1341,7 +1349,7 @@ const topics = [
             "head переноситься в body",
             '<html lang="uk"><head><title>Сторінка</title></head></html>',
         ],
-        [
+        [2,
             "видимий вміст",
             "<body>",
             "body містить видиму частину документа",
@@ -1352,7 +1360,7 @@ const topics = [
             "видимий текст потрапляє в body",
             "<body><p>Привіт</p></body>",
         ],
-        [
+        [3,
             "унікальний ідентифікатор",
             "id",
             "id ідентифікує один елемент у документі",
@@ -1364,7 +1372,7 @@ const topics = [
             "елемент стане невидимим",
             '<div id="profile">Профіль</div>',
         ],
-        [
+        [4,
             "глобальний клас",
             "class",
             "class групує елементи для стилів або скриптів",
@@ -1378,7 +1386,7 @@ const topics = [
         ],
     ]),
     make("text", "Текст і базові елементи", "Заголовки, абзаци, посилання та цитати", [
-        [
+        [0,
             "абзац",
             "<p>",
             "p позначає абзац",
@@ -1390,7 +1398,7 @@ const topics = [
             "з’являється таблиця",
             "<p>Опис товару</p>",
         ],
-        [
+        [1,
             "рівень заголовка",
             "<h1>",
             "h1 має найвищий рівень",
@@ -1402,7 +1410,7 @@ const topics = [
             "створюється список",
             "<h1>Документація HTML</h1>",
         ],
-        [
+        [2,
             "посилання",
             "href",
             "a з href створює гіперпосилання",
@@ -1414,7 +1422,7 @@ const topics = [
             "текст стає цитатою",
             '<a href="/docs">Документація</a>',
         ],
-        [
+        [3,
             "важливий текст",
             "<strong>",
             "strong передає важливість тексту",
@@ -1426,7 +1434,7 @@ const topics = [
             "створюється нова сторінка",
             "<strong>Увага</strong>",
         ],
-        [
+        [4,
             "розгорнута цитата",
             "<blockquote>",
             "blockquote позначає окрему цитату",
@@ -1440,7 +1448,7 @@ const topics = [
         ],
     ]),
     make("lists-tables", "Списки і таблиці", "Списки, рядки, комірки та заголовки даних", [
-        [
+        [0,
             "маркований список",
             "<ul>",
             "ul створює невпорядкований список",
@@ -1452,7 +1460,7 @@ const topics = [
             "створиться заголовок",
             "<ul><li>HTML</li><li>CSS</li></ul>",
         ],
-        [
+        [1,
             "нумерований список",
             "<ol>",
             "ol створює впорядкований список",
@@ -1464,7 +1472,7 @@ const topics = [
             "з’явиться аудіо",
             "<ol><li>Перший крок</li><li>Другий крок</li></ol>",
         ],
-        [
+        [2,
             "пункт списку",
             "<li>",
             "li є пунктом ul або ol",
@@ -1476,7 +1484,7 @@ const topics = [
             "створиться форма",
             '<ul><li><a href="/html">HTML</a></li></ul>',
         ],
-        [
+        [3,
             "рядок таблиці",
             "<tr>",
             "tr позначає рядок таблиці",
@@ -1488,7 +1496,7 @@ const topics = [
             "з’явиться checkbox",
             "<table><tr><td>Київ</td></tr></table>",
         ],
-        [
+        [4,
             "заголовкова комірка",
             "<th>",
             "th позначає заголовок даних",
@@ -1502,7 +1510,7 @@ const topics = [
         ],
     ]),
     make("forms", "Форми", "Керування введенням, labels та передаванням даних", [
-        [
+        [0,
             "надсилання даних",
             "<form>",
             "form об’єднує елементи керування",
@@ -1514,7 +1522,7 @@ const topics = [
             "поле стане hidden",
             '<form action="/register" method="post"></form>',
         ],
-        [
+        [1,
             "текстове поле",
             'type="text"',
             "input type text створює однорядкове поле",
@@ -1526,7 +1534,7 @@ const topics = [
             "сторінка перейде за URL",
             '<input type="text" name="name" value="Олена">',
         ],
-        [
+        [2,
             "зв’язок label із полем",
             "for",
             "for label має збігатися з id поля",
@@ -1538,7 +1546,7 @@ const topics = [
             "input буде видалено",
             '<label for="email">Email</label><input id="email">',
         ],
-        [
+        [3,
             "обов’язкове поле",
             "required",
             "required бере участь у constraint validation",
@@ -1550,7 +1558,7 @@ const topics = [
             "форма одразу відправиться",
             '<input name="email" type="email" required>',
         ],
-        [
+        [4,
             "багаторядковий ввід",
             "<textarea>",
             "textarea призначений для кількох рядків",
@@ -1564,7 +1572,7 @@ const topics = [
         ],
     ]),
     make("semantic", "Семантичний HTML", "Смислова структура сторінки та landmark-елементи", [
-        [
+        [0,
             "основний контент",
             "<main>",
             "main позначає домінантний вміст body",
@@ -1576,7 +1584,7 @@ const topics = [
             "зникне body",
             "<main><h1>Каталог</h1></main>",
         ],
-        [
+        [1,
             "навігація",
             "<nav>",
             "nav позначає блок навігаційних посилань",
@@ -1588,7 +1596,7 @@ const topics = [
             "посилання стануть кнопками",
             '<nav aria-label="Основна"><a href="/">Головна</a></nav>',
         ],
-        [
+        [2,
             "самостійний матеріал",
             "<article>",
             "article є самостійною композицією",
@@ -1600,7 +1608,7 @@ const topics = [
             "створиться список",
             "<article><h2>Новина</h2><p>Текст</p></article>",
         ],
-        [
+        [3,
             "тематичний розділ",
             "<section>",
             "section групує тематично пов’язаний вміст",
@@ -1612,7 +1620,7 @@ const topics = [
             "додасться input",
             "<section><h2>Контакти</h2></section>",
         ],
-        [
+        [4,
             "додатковий вміст",
             "<aside>",
             "aside містить опосередковано пов’язаний вміст",
@@ -1626,7 +1634,7 @@ const topics = [
         ],
     ]),
     make("media", "Медіа та вбудований контент", "Зображення, відео, аудіо, iframe та субтитри", [
-        [
+        [0,
             "зображення",
             "<img>",
             "img вбудовує зображення",
@@ -1638,7 +1646,7 @@ const topics = [
             "текст стане заголовком",
             '<img src="logo.svg" alt="Логотип">',
         ],
-        [
+        [1,
             "альтернативний текст",
             "alt",
             "alt дає текстову альтернативу зображенню",
@@ -1650,7 +1658,7 @@ const topics = [
             "з’явиться track",
             '<img src="chart.png" alt="Діаграма продажів">',
         ],
-        [
+        [2,
             "відео",
             "<video>",
             "video вбудовує відео",
@@ -1662,7 +1670,7 @@ const topics = [
             "буде відправлена форма",
             '<video controls src="intro.mp4"></video>',
         ],
-        [
+        [3,
             "джерело медіа",
             "<source>",
             "source задає варіант медіаресурсу",
@@ -1674,7 +1682,7 @@ const topics = [
             "завантажиться CSS",
             '<video controls><source src="movie.mp4" type="video/mp4"></video>',
         ],
-        [
+        [4,
             "субтитри",
             "<track>",
             "track додає timed text до audio або video",
@@ -1688,7 +1696,7 @@ const topics = [
         ],
     ]),
     make("head", "Head і метадані", "title, meta, link та ресурси документа", [
-        [
+        [0,
             "метадані",
             "<head>",
             "head містить машинно-читану інформацію",
@@ -1700,7 +1708,7 @@ const topics = [
             "створиться таблиця",
             "<head><title>Курс HTML</title></head>",
         ],
-        [
+        [1,
             "назва документа",
             "<title>",
             "title задає назву вкладки",
@@ -1712,7 +1720,7 @@ const topics = [
             "з’явиться форма",
             "<title>Курс HTML</title>",
         ],
-        [
+        [2,
             "кодування",
             'charset="UTF-8"',
             "charset визначає кодування документа",
@@ -1724,7 +1732,7 @@ const topics = [
             "вставиться відео",
             '<meta charset="UTF-8">',
         ],
-        [
+        [3,
             "зовнішній CSS",
             '<link rel="stylesheet">',
             "link описує зв’язок із таблицею стилів",
@@ -1736,7 +1744,7 @@ const topics = [
             "створиться заголовок",
             '<link rel="stylesheet" href="app.css">',
         ],
-        [
+        [4,
             "опис сторінки",
             'name="description"',
             "meta description містить короткий опис",
@@ -1750,7 +1758,7 @@ const topics = [
         ],
     ]),
     make("accessibility", "Accessibility", "Доступність, клавіатура, labels та текстові альтернативи", [
-        [
+        [0,
             "доступна назва поля",
             "<label>",
             "label описує елемент форми",
@@ -1762,7 +1770,7 @@ const topics = [
             "label буде прихований",
             '<label for="phone">Телефон</label><input id="phone">',
         ],
-        [
+        [1,
             "клавіатурна кнопка",
             "<button>",
             "button має вбудовану клавіатурну взаємодію",
@@ -1774,7 +1782,7 @@ const topics = [
             "відкриється iframe",
             '<button type="button">Відкрити меню</button>',
         ],
-        [
+        [2,
             "текстова альтернатива",
             "alt",
             "інформативне зображення має описовий alt",
@@ -1786,7 +1794,7 @@ const topics = [
             "зникне body",
             '<img src="team.jpg" alt="Команда на зустрічі">',
         ],
-        [
+        [3,
             "заголовкова комірка",
             "scope",
             "scope уточнює рядок або стовпець заголовка",
@@ -1798,7 +1806,7 @@ const topics = [
             "з’явиться audio",
             '<th scope="col">Ціна</th>',
         ],
-        [
+        [4,
             "доступна область",
             "aria-labelledby",
             "атрибут посилається на елемент із текстом назви",
@@ -1812,7 +1820,7 @@ const topics = [
         ],
     ]),
     make("seo", "Основи SEO", "Зрозуміла структура, title, headings та опис сторінки", [
-        [
+        [0,
             "назва сторінки",
             "<title>",
             "title дає назву документа",
@@ -1824,7 +1832,7 @@ const topics = [
             "CSS не завантажиться",
             "<title>Путівник містом</title>",
         ],
-        [
+        [1,
             "ієрархія заголовків",
             "h1 → h2",
             "заголовки створюють логічну ієрархію",
@@ -1836,7 +1844,7 @@ const topics = [
             "текст буде прихований",
             "<h1>HTML</h1><h2>Форми</h2>",
         ],
-        [
+        [2,
             "опис у сніпеті",
             "meta description",
             "description містить короткий опис сторінки",
@@ -1848,7 +1856,7 @@ const topics = [
             "з’явиться відео",
             '<meta name="description" content="Практичний курс HTML">',
         ],
-        [
+        [3,
             "семантична структура",
             "<main>",
             "семантичні елементи допомагають зрозуміти структуру",
@@ -1860,7 +1868,7 @@ const topics = [
             "завантажиться картинка",
             "<main><h1>Курс HTML</h1></main>",
         ],
-        [
+        [4,
             "описове посилання",
             "текст посилання",
             "текст a має передавати призначення посилання",

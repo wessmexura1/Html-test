@@ -161,13 +161,10 @@ const reviewedHardContexts = {
     'javascript/js-modern': ['optional-index', 'set-duplicates', 'map-key', 'price-sorting-view', 'nullish-assignment'],
 };
 
-import jsData from './jsQuestionData.mjs';
-const jsTopics = new Map(jsData.map(topic => [topic.slug, topic]));
-
-export function metadataFor(technology, topic, difficulty, index) {
+export function metadataFor(technology, topic, difficulty, index, authored) {
     const key = `${technology}/${topic}/${difficulty}/${index}`;
     if (technology === 'javascript') {
-        const meta = jsTopics.get(topic)?.[difficulty]?.[index]?.[4];
+        const meta = authored;
         if (!meta?.skill || !meta.explanation) throw new Error(`Missing reviewed JS metadata: ${key}`);
         const claim = claims[key];
         return {

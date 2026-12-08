@@ -5,6 +5,7 @@ import reactData from "../reactQuestionData.mjs";
 import jsData from "../jsQuestionData.mjs";
 import { makeBank } from "../questionBank.mjs";
 import { coreSkillsFor } from "../skillProfiles.mjs";
+import { limitsFor } from "../soupEngine.mjs";
 
 const technologies = [
     { name: "HTML", data: htmlData, expectedTopics: 9, expectedQuestions: 135 },
@@ -146,18 +147,20 @@ for (const technology of technologies) {
         }
         const skills = coreSkillsFor(technology.name.toLowerCase(), topic.slug);
         const mapped = new Set();
-        if (skills.length !== 2 || new Set(skills.map((skill) => skill.id)).size !== 2) {
-            issues.push(`${technology.name}/${topic.slug}: потрібні дві різні базові навички`);
+        if (!skills.length || skills.length > limitsFor(technology.data.length).perTopic ||
+            new Set(skills.map((skill) => skill.id)).size !== skills.length) {
+            issues.push(`${technology.name}/${topic.slug}: базові навички мають бути унікальними й укладатися в бюджет першої перевірки`);
         }
         for (const { id, items } of skills) {
             if (!items.some((item) => item.difficulty === 'medium') || !items.some((item) => item.applied) ||
                 new Set(items.map((item) => item.context)).size < 2) {
                 issues.push(`${technology.name}/${topic.slug}/${id}: потрібні Medium і два різні контексти, один із застосуванням`);
             }
-            for (const { difficulty, index } of items) {
-                const slot = `${difficulty}/${index}`;
-                if (!topic[difficulty]?.[index] || mapped.has(slot)) issues.push(`${technology.name}/${topic.slug}/${id}: некоректне призначення ${slot}`);
-                mapped.add(slot);
+            for (const { templateId } of items) {
+                if (!bank.some((question) => question.templateId === templateId) || mapped.has(templateId)) {
+                    issues.push(`${technology.name}/${topic.slug}/${id}: некоректне призначення ${templateId}`);
+                }
+                mapped.add(templateId);
             }
         }
         for (const difficulty of ["medium", "hard"]) {

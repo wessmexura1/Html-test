@@ -1,5 +1,6 @@
-// These are the two core skills sampled per topic within the existing question budget.
-// Slot indexes are zero-based. A trailing * denotes application to a concrete case.
+import { additionalOutcomes, coreFollowups, optionalOutcomes, prerequisites, recheckItems } from './coverageProfiles.mjs';
+
+// Each slot refers to the permanent key on an authored item. A trailing * denotes application.
 // Unmarked slots share one rule-check context and do not corroborate each other.
 const profiles = {
     html: {
@@ -88,6 +89,8 @@ const equivalentContexts = {
     'followup-git-readd': 'index-snapshot',
     'react-use-effect-hard-1': 'effect-option-identity',
     'followup-effect-dep-primitive': 'effect-option-identity',
+    'react-state-hard-1': 'state-updater-queue',
+    'followup-state-queue': 'state-updater-queue',
 };
 
 export function contextFor(templateId, fallback) {
@@ -97,11 +100,37 @@ export function contextFor(templateId, fallback) {
 export function coreSkillsFor(technology, slug) {
     return (profiles[technology]?.[slug] ?? []).map(([id, label, slots]) => ({
         id, label,
-        items: slots.split(' ').map((slot) => ({
-            difficulty: { e: 'easy', m: 'medium', h: 'hard' }[slot[0]],
-            index: Number(slot[1]),
-            applied: slot.endsWith('*'),
-            context: slot.endsWith('*') ? slot.slice(0, -1) : 'rule',
-        })),
+        items: slots.split(' ').map((slot) => bankSlot(technology, slug, slot)),
     }));
+}
+
+const difficultyFor = { e: 'easy', m: 'medium', h: 'hard' };
+
+function bankSlot(technology, slug, slot) {
+    const difficulty = difficultyFor[slot[0]];
+    const applied = slot.endsWith('*');
+    const context = applied ? slot.slice(0, -1) : 'rule';
+    const key = Number(slot.slice(1, applied ? -1 : undefined));
+    const templateId = `${technology}-${slug}-${difficulty}-${key}`;
+    return { templateId, difficulty, key, applied, context: contextFor(templateId, context) };
+}
+
+export function topicSkillsFor(technology, slug) {
+    const core = coreSkillsFor(technology, slug).map((skill) => ({ ...skill, core: true }));
+    const extras = (additionalOutcomes[technology]?.[slug] ?? []).map(([id, label, slots]) => ({
+        id, label, core: false,
+        items: slots.split(' ').filter((slot) => /^[emh]\d+\*?$/.test(slot))
+            .map((slot) => bankSlot(technology, slug, slot)),
+        reserved: slots.split(' ').filter((slot) => !/^[emh]\d+\*?$/.test(slot)),
+    }));
+    return core.concat(extras).map(({ reserved = [], ...skill }) => {
+        const outcomeId = `${technology}/${slug}/${skill.id}`;
+        const checks = coreFollowups[outcomeId];
+        return {
+            ...skill, outcomeId, required: !optionalOutcomes.has(outcomeId),
+            prerequisites: prerequisites[outcomeId] ?? [],
+            reserved: checks ? reserved.concat(checks.split(' ')) : reserved,
+            rechecks: recheckItems[outcomeId]?.split(' ') ?? [],
+        };
+    });
 }

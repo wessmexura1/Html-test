@@ -1,4 +1,6 @@
-export const ALGORITHM_VERSION = 4;
+export const ALGORITHM_VERSION = 5;
+export const SKILL_REPORT_VERSION = 4;
+export const SCORING_REVISION = 1;
 export const TEST_TIMES = { html: '20–30', css: '30–45', javascript: '45–60', react: '45–60', git: '20–30' };
 export const limitsFor = (topicCount) => ({ perTopic: 5, extraTopics: Math.ceil(topicCount * 0.2), total: topicCount * 5 + Math.ceil(topicCount * 0.2) });
 export const MIN_ANSWERED_PER_TOPIC = 2;
@@ -18,16 +20,48 @@ export function bankEvidenceCapacity(bank, slug) {
     return hard.some((question) => question.transfer) ? 100 : 94;
 }
 
+export function validAnswerSelection(question, selected, skipped = false) {
+    if (!Array.isArray(question?.correctIds) || !Array.isArray(selected) || typeof skipped !== 'boolean') return false;
+    if (skipped) return selected.length === 0;
+    return selected.length > 0 && selected.length <= question.correctIds.length &&
+        new Set(selected).size === selected.length && (!question.options ||
+            (Array.isArray(question.options) && selected.every((id) => question.options.some((option) => option?.id === id))));
+}
+
+export function scoringModeFor(question) {
+    return question.scoringMode ?? (question.difficulty === 'medium' && question.correctIds.length === 2 ? 'partial-penalty' : 'strict');
+}
+
+export function answerFormat(question) {
+    const correctCount = question.correctIds.length;
+    const optionCount = question.options.length;
+    let combinations = 1;
+    for (let i = 1; i <= correctCount; i++) combinations *= (optionCount - i + 1) / i;
+    return {
+        responseType: correctCount === 1 ? 'single-choice' : 'multiple-choice',
+        guessProbability: 1 / combinations,
+        scoringMode: scoringModeFor(question),
+    };
+}
+
 export function scoreAnswer(question, selected) {
-    if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length) return 0;
-    if (selected.length > question.correctIds.length || (question.options && selected.some((id) => !question.options.some((option) => option.id === id)))) return 0;
-    if (question.difficulty === 'medium' && question.correctIds.length === 2) {
-        if (!Array.isArray(question.options)) return 0;
+    if (!validAnswerSelection(question, selected)) return 0;
+    if (scoringModeFor(question) === 'partial-penalty') {
+        const wrongCount = (question.options?.length ?? 0) - question.correctIds.length;
+        if (wrongCount <= 0) return 0;
         const correct = selected.filter((id) => question.correctIds.includes(id)).length;
-        return Math.max(0, correct / 2 - (selected.length - correct) / 3);
+        return Math.max(0, correct / question.correctIds.length - (selected.length - correct) / wrongCount);
     }
     if (selected.some((id) => !question.correctIds.includes(id))) return 0;
     return selected.length === question.correctIds.length ? 1 : 0.5;
+}
+
+export function answerEvidenceType(question, selected, skipped) {
+    if (skipped) return 'skipped';
+    const correct = selected.filter((id) => question.correctIds.includes(id)).length;
+    if (correct === question.correctIds.length && correct === selected.length) return 'full';
+    if (correct === 0) return 'wrong';
+    return correct === selected.length ? 'partial' : 'mixed';
 }
 
 export function consistencyOf(answers) {

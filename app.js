@@ -1,4 +1,4 @@
-import { ALGORITHM_VERSION, TEST_TIMES, formatScore } from "./soupEngine.mjs";
+import { ALGORITHM_VERSION, SKILL_REPORT_VERSION, TEST_TIMES, formatScore } from "./soupEngine.mjs";
 import { attemptState, claimAttempt, saveAttempt, savedKey } from "./attemptPolicy.mjs";
 import { renderHighlightedCode } from "./syntaxHighlight.mjs";
 import { canRecordReview, createSubmission, freezePrediction, MAX_SOLUTION_LENGTH, practiceDecision, validPrediction, validatePracticeCatalog, validSubmission } from "./practiceAssessment.mjs";
@@ -48,7 +48,6 @@ let coverageTools;
 let DiagnosticSession;
 let practiceView = null;
 const pilotAssignment = new URLSearchParams(location.search).get("pilot");
-let notice = "";
 let storageWarning = "";
 const app = document.querySelector("#app");
 const headerBack = document.querySelector("#header-back");
@@ -56,7 +55,7 @@ let backTarget = null;
 let routeReturn = null;
 const storageKey = (kind, tech) => {
     if (kind === "practice" || kind === "pilot" || kind === "practice-draft") return `${PRACTICE_REVISION}-${kind}-${tech}`;
-    return savedKey(kind, tech, kind === "followup" ? coverageTools.FOLLOWUP_VERSION : ALGORITHM_VERSION);
+    return savedKey(kind, tech, ["followup", "rechecks"].includes(kind) ? coverageTools.FOLLOWUP_VERSION : ALGORITHM_VERSION);
 };
 function currentAttempt(tech) {
     try {
@@ -72,7 +71,9 @@ function setBack(target) {
 }
 function readSaved(kind, tech, fallback) {
     try {
-        return JSON.parse(localStorage.getItem(storageKey(kind, tech))) ?? fallback;
+        const raw = localStorage.getItem(storageKey(kind, tech)) ??
+            (kind === "followup" ? localStorage.getItem(savedKey(kind, tech, 1)) : null);
+        return JSON.parse(raw) ?? fallback;
     } catch {
         storageWarning = "Не вдалося прочитати збереження. Поточну діагностику можна пройти в цій вкладці.";
         return fallback;
@@ -136,9 +137,10 @@ async function prepareCoverage() {
         coverageCatalog = catalog;
     }
 }
-function currentCoverage() {
+function currentCoverage(override = null) {
     const attempts = Object.fromEntries(Object.keys(technologies).map((key) => [key, currentAttempt(key)]));
-    return coverageTools.coverageRoute(coverageCatalog, attempts, (id) => readSaved("followup", id, null));
+    return coverageTools.coverageRoute(coverageCatalog, attempts, (id) => readSaved("followup", id, null),
+        (id) => override?.id === id ? override.rounds : readSaved("rechecks", id, []));
 }
 async function loadScreen(load, show, retry, technology = "") {
     layout('<div class="test-wrap"><p class="session-notice" role="status">Завантажуємо дані діагностики…</p></div>');
@@ -332,7 +334,7 @@ function topicScreen(key) {
         <p class="test-duration">Орієнтовний час проходження: ${TEST_TIMES[key]} хвилин.</p>
         <div class="module-summary"><div><strong>${t.data.reduce((count, topic) => count + topic.easy.length + topic.medium.length + topic.hard.length, 0)}</strong><span>питань трьох рівнів у базі</span></div>
         ${controls}</div>
-        <p class="attempt-hint">${attempt.kind === "completed" ? "Діагностику завершено. Повторне проходження недоступне." : attempt.kind === "active" ? "Незавершену спробу можна продовжити, але не почати заново." : attempt.kind === "blocked" ? "Повторне проходження на цьому пристрої недоступне." : "Для кожної технології доступна одна спроба в цьому браузері."}</p>
+        <p class="attempt-hint">${attempt.kind === "completed" ? "Діагностику завершено. Окремі навички можна перевірити повторно в карті знань." : attempt.kind === "active" ? "Незавершену спробу можна продовжити, але не почати заново." : attempt.kind === "blocked" ? "Дані спроби недоступні в цьому браузері." : "Для кожної технології доступна одна основна спроба в цьому браузері."}</p>
         <div class="section-head topic-title"><h2>Теми перевірки</h2></div>
         <div class="topic-grid">${t.data.map((topic, i) => t.key === "css" && cssTopicPhotos[i]
             ? `<div class="topic topic-image"><div class="topic-photo" style="--topic-photo: url('${cssTopicPhotos[i]}')"><img src="${cssTopicPhotos[i]}" alt="" width="480" height="280" loading="lazy"></div><h3>${esc(topic.name)}</h3></div>`
@@ -350,7 +352,12 @@ function openAttempt(key, resume) {
     if (attempt.kind === "completed") return showStoredResult();
     if (attempt.kind === "blocked") return topicScreen(key);
     if (attempt.kind === "active") {
-        session = new DiagnosticSession(selectedTechnology, { saved: attempt.session });
+        try {
+            session = new DiagnosticSession(selectedTechnology, { saved: attempt.session });
+        } catch {
+            storageWarning = "Не вдалося відновити дані цієї спроби.";
+            return topicScreen(key);
+        }
         if (session.state.version !== attempt.session.version && !persist()) return;
     } else {
         if (resume) return topicScreen(key);
@@ -367,16 +374,15 @@ function openAttempt(key, resume) {
         }
         session = candidate;
     }
-    notice = "";
     renderQuestion();
 }
 function renderOptions(question, selected, technology) {
     const multiple = question.correctIds.length > 1;
     return question.options.map((option) => `<label class="option">
-        <input type="${multiple ? "checkbox" : "radio"}" name="answer" value="${option.id}" ${selected.includes(option.id) ? "checked" : ""}>
+        <input type="${multiple ? "checkbox" : "radio"}" name="answer" value="${esc(option.id)}" ${selected.includes(option.id) ? "checked" : ""}>
         <span>${displayText(option.text, technology)}</span></label>`).join("");
 }
-function questionForm(question, { selected = [], technology, tag, number, backLabel, followup = false }) {
+function questionForm(question, { selected = [], technology, tag, number, backLabel, followup = false, recorded = false }) {
     const prompt = displayText(question.prompt, technology);
     const max = question.correctIds.length;
     const heading = followup ? `<h1 class="followup-heading">${prompt}</h1>` : `<h2>${prompt}</h2>`;
@@ -384,15 +390,15 @@ function questionForm(question, { selected = [], technology, tag, number, backLa
         <div class="question-heading"><div class="q-tag"><b>${esc(tag)}</b>${number ? `<span>Питання ${number}</span>` : ""}</div>${heading}</div>
         ${question.code ? `<div class="code-panel"><div class="code-toolbar">${technologies[technology].name}</div><pre class="code" tabindex="0" role="region" aria-label="Фрагмент коду"><code>${renderHighlightedCode(question.code)}</code></pre></div>` : ""}
         <div class="question-card">
-            <fieldset class="options" ${max > 1 ? 'aria-describedby="answer-selection"' : ""}>
+            <fieldset class="options" ${recorded ? "disabled" : ""} ${max > 1 ? 'aria-describedby="answer-selection"' : ""}>
                 <legend class="sr-only">${prompt}</legend>
                 ${max > 1 ? `<p class="answer-selection" id="answer-selection" data-selection-status role="status">Обрано ${selected.length} із ${max}</p>` : ""}
                 ${renderOptions(question, selected, technology)}
             </fieldset>
             <div class="test-actions">
                 <button type="button" class="btn secondary" data-action="${followup ? "followup-result" : "back"}">${backLabel}</button>
-                <button type="button" class="text-action" data-action="${followup ? "skip-followup" : "skip"}">Пропустити</button>
-                <button type="submit" class="btn" data-action="${followup ? "answer-followup" : "answer"}" ${selected.length ? "" : "disabled"}>Відповісти</button>
+                ${recorded ? "" : `<button type="button" class="text-action" data-action="${followup ? "skip-followup" : "skip"}">Пропустити</button>`}
+                <button type="submit" class="btn" data-action="${followup ? "answer-followup" : "answer"}" ${selected.length || recorded ? "" : "disabled"}>${recorded ? "Далі" : "Відповісти"}</button>
             </div>
         </div></form>`;
 }
@@ -402,13 +408,13 @@ function renderQuestion() {
     const state = session.state;
     setBack("question-back");
     const saved = state.answers.find((a) => a.id === question.id);
-    const selected = state.drafts[question.id] ?? saved?.selected ?? [];
+    const selected = saved?.selected ?? state.drafts[question.id] ?? [];
     const visitedTopics = new Set([...state.answers.map((a) => a.slug), question.slug]).size;
     layout(`<div class="test-wrap ${question.code ? "has-code" : ""}">
         <h1 class="sr-only">Діагностика ${selectedTechnology.name}</h1>
-        <div class="progress-row"><span>${question.topic}</span><span>Питання ${state.questionIndex + 1} · розпочато тем: ${visitedTopics} / ${selectedTechnology.data.length}</span></div>
-        ${notice ? `<p class="session-notice" role="status">${notice}</p>` : ""}
-        ${questionForm(question, { selected, technology: selectedTechnology.key, tag: question.difficulty.toUpperCase(),
+        <div class="progress-row"><span>${esc(question.topic)}</span><span>Питання ${state.questionIndex + 1} · розпочато тем: ${visitedTopics} / ${selectedTechnology.data.length}</span></div>
+        ${saved ? `<p class="session-notice">${saved.skipped ? "Завдання пропущено." : "Відповідь зафіксовано."}</p>` : ""}
+        ${questionForm(question, { selected, technology: selectedTechnology.key, tag: String(question.difficulty).toUpperCase(), recorded: Boolean(saved),
             number: state.questionIndex + 1, backLabel: state.questionIndex === 0 ? "До модуля" : "Назад" })}</div>`);
 }
 function answer(skipped = false) {
@@ -416,9 +422,8 @@ function answer(skipped = false) {
     if (!question) return;
     const selected = [...app.querySelectorAll('input[name="answer"]:checked')].map((i) => i.value);
     return withAttemptLock(session.technology.key, () => {
-        const update = session.submit(selected, skipped);
-        if (!update) return;
-        notice = update.revised ? "Відповідь оновлено. Уже показані завдання залишаються у спробі." : "";
+        const saved = session.state.answers.find((item) => item.id === question.id);
+        if (!session.submit(saved?.selected ?? selected, saved?.skipped ?? skipped)) return;
         if (persist()) renderQuestion();
     });
 }
@@ -427,7 +432,6 @@ function back() {
     return withAttemptLock(session.technology.key, () => {
         if (session.state.questionIndex === 0) return topicScreen(session.technology.key);
         session.state.questionIndex--;
-        notice = "";
         if (persist()) renderQuestion();
     });
 }
@@ -521,11 +525,26 @@ function practiceSummary(topic, assessment) {
     </details>`;
 }
 
-function followupAction(skill, report) {
-    if (skill.next) {
-        return `<button class="btn secondary followup-trigger" data-action="check-skill" data-tech="${report.technology}" data-skill="${skill.id}">${skill.pending ? "Продовжити доперевірку" : "Доперевірити"}</button>`;
+const recheckLabels = {
+    "after-study": "Перевірка після навчання",
+    retention: "Перевірка збереження знань",
+    conflict: "Перевірка розбіжності",
+};
+const practiceLabels = { pass: "підтверджено", fail: "є помилка", unscorable: "потрібні додаткові дані" };
+
+function followupAction(skill, report, disagreement = false) {
+    const mode = skill.recheck.active?.mode ?? (disagreement ? "conflict" : skill.status === "confirmed" ? "retention" : "after-study");
+    if (skill.recheck.active || (skill.recheck.first && (!skill.next || disagreement) && !skill.pending)) {
+        const label = skill.recheck.active ? "Продовжити перевірку" :
+            { conflict: "Перевірити розбіжність", retention: "Перевірити повторно", "after-study": "Перевірити після навчання" }[mode];
+        return `<button class="btn secondary followup-trigger" data-action="check-skill" data-mode="${mode}" data-tech="${report.technology}" data-skill="${esc(skill.id)}">${label}</button>`;
     }
-    if (skill.status === "confirmed" || skill.status === "gap") return "";
+    if (skill.next) {
+        return `<button class="btn secondary followup-trigger" data-action="check-skill" data-tech="${report.technology}" data-skill="${esc(skill.id)}">${skill.pending ? "Продовжити доперевірку" : "Доперевірити"}</button>`;
+    }
+    if (disagreement) return '<p class="followup-limit">Для розбіжності поки бракує нових завдань із цієї навички.</p>';
+    if (skill.status === "gap") return '<p class="followup-limit">Для повторної перевірки цієї навички поки бракує нових завдань.</p>';
+    if (skill.status === "confirmed") return "";
     return `<p class="followup-limit">${skill.issued >= coverageTools.MAX_FOLLOWUPS ? "Ліміт доперевірки цієї навички вичерпано." : "У цій карті немає доступних завдань з новим контекстом для цієї навички."}</p>`;
 }
 
@@ -537,33 +556,47 @@ function dependencyNote(dependency, report) {
             : ""}</li>`;
 }
 
+function evidenceSummary(skill, practical) {
+    const { assessedContexts, supportingContexts, appliedContexts, lastCheckedAt, misconceptions } = skill.assessment;
+    const date = Number.isFinite(lastCheckedAt) && lastCheckedAt > 0 ? new Intl.DateTimeFormat("uk-UA").format(lastCheckedAt) : null;
+    return `<p>Перевірено контекстів: ${assessedContexts}. Повні підтвердження: ${supportingContexts}, із них застосування: ${appliedContexts}.${date ? ` Остання відповідь ${date}.` : ""}</p>
+        ${practical ? `<p>Самостійна практика — ${practiceLabels[practical.state]}.${practical.note ? " " + esc(practical.note) : ""}</p>` : ""}
+        ${misconceptions.length ? `<ul>${misconceptions.map(({ id, contexts }) =>
+            `<li>${contexts > 1 ? "Повторювана помилка" : "Можлива причина помилки"} — ${esc(coverageTools.misconceptionLabels[id])}.</li>`).join("")}</ul>` : ""}`;
+}
+
 function showSkillResult(report) {
     followup = null;
     const coverage = currentCoverage();
     const observation = (item) => {
         if (item.skipped) return "Пропущено";
         if (item.score === 1) return "Повна відповідь";
-        if (item.score === 0.5) return "Часткова відповідь";
-        return item.score > 0 ? "Часткова відповідь із помилкою" : "Помилка";
+        if (item.evidenceType === "mixed" || (item.score > 0 && item.score < 0.5)) return "Часткова відповідь із помилкою";
+        return item.score === 0.5 ? "Часткова відповідь" : "Помилка";
     };
     const evidenceList = (items) => items.length ? `<ul>${items.map((item) =>
         `<li>${esc(item.prompt)} <strong>${observation(item)}</strong>${item.origin === "followup" ? " · Доперевірка" : ""}</li>`).join("")}</ul>` : "";
     const topics = report.topics.map((topic) => ({ topic, row: coverage.topics.get(report.technology + "/" + topic.slug) })).filter(({ row }) => row);
     const total = topics.reduce((sum, { row }) => sum + row.requiredCount, 0);
     const confirmed = topics.reduce((sum, { row }) => sum + row.confirmedCount, 0);
+    const core = topics.flatMap(({ row }) => row.skills.filter((skill) => skill.core));
+    const coreSummary = report.version < ALGORITHM_VERSION
+        ? [report.confirmedSkills, report.totalSkills]
+        : [core.filter((skill) => skill.primaryStatus === "confirmed").length, core.length];
     layout(`<div class="test-wrap result-wrap"><div class="eyebrow">Результат / ${technologies[report.technology].name}</div>
         <h1 class="screen-title">Карта знань</h1>
         <div class="result-card skill-report">
             <p class="result-status">Базові навички в основній діагностиці</p>
-            <div class="result-score">${report.confirmedSkills} / ${report.totalSkills}</div>
+            <div class="result-score">${esc(coreSummary[0])} / ${esc(coreSummary[1])}</div>
             <p class="coverage">Обов’язкові навички для маршруту: ${confirmed} із ${total} підтверджено.</p>
             <p>Доперевірка уточнює окремі навички та зберігається в цій карті. Пропущені завдання не дають підтвердження.</p>
+            ${report.version < ALGORITHM_VERSION ? `<p>Основний звіт збережено за правилами СОУП v${esc(report.version)}. Для поточного маршруту враховано свідчення, які вдалося звірити з банком.</p>` : ""}
             <div class="result-list">${topics.map(({ topic, row }) => {
-                const unclassified = (topic.supplementalEvidence ?? []).filter((item) => !coverage.classified.has(row.id + "/" + item.prompt));
+                const unclassified = (topic.supplementalEvidence ?? []).filter((item) => !coverage.classified.has(item.templateId));
                 const practice = practiceDecision(row, readSaved("practice", row.id, null), report.attemptId);
                 return `<section class="result-topic skill-topic" data-coverage-topic="${row.id}">
                 <div><h2>${esc(topic.name)}</h2><small>${row.confirmedCount} із ${row.requiredCount} обов’язкових навичок підтверджено</small>
-                    <small>Основна спроба: ${topic.answeredCount} відповідей · ${topic.skippedCount} пропусків</small></div>
+                    <small>Основна спроба: ${esc(topic.answeredCount)} відповідей · ${esc(topic.skippedCount)} пропусків</small></div>
                 <div class="skill-topic-body"><p class="skill-recommendation">${practice.decision === "skip" ?
                     "Тему можна пропустити" : practice.failed.length ? "Опрацювати навички з помилками у практиці" :
                         practice.decision === "defer" && row.status === "study" ? "Звірити результати діагностики та практики" :
@@ -571,17 +604,27 @@ function showSkillResult(report) {
                                 coverageRecommendations[row.status]}</p>
                 ${row.skills.map((skill) => {
                     const needed = row.blockedBy[skill.id];
+                    const disagreement = practice.disagreements.includes(skill.id);
+                    const historic = report.version < ALGORITHM_VERSION && !skill.baseline.length
+                        ? topic.skills?.find((item) => row.id + "/" + item.id === skill.id) : null;
                     return `<details class="skill-detail" data-outcome="${skill.id}">
                         <summary><span>${esc(skill.label)}${skill.required ? "" : " · додаткова"}</span><b>${skillLabels[skill.status]}</b></summary>
+                        ${evidenceSummary(skill, practice.practical[skill.id])}
+                        ${disagreement ? '<p>Діагностика й самостійна практика дали різні сигнали для цієї навички.</p>' : ""}
                         ${evidenceList(skill.evidence) || '<p>Відповідей про цю навичку немає.</p>'}
-                        ${needed.length ? `<p>Спочатку з’ясуй стан пов’язаних навичок.</p><ul class="skill-dependencies">${needed.map((dependency) => dependencyNote(dependency, report)).join("")}</ul>` : ""}
-                        ${followupAction(skill, report)}
+                        ${historic?.evidence?.length ? `<details><summary>Свідчення з попереднього звіту · ${skillLabels[historic.status] ?? ""}</summary>${evidenceList(historic.evidence)}</details>` : ""}
+                        ${skill.recheck.rounds.length ? `<details class="recheck-history"><summary>Історія перевірок</summary>
+                            ${evidenceList(skill.baseline)}
+                            <ul>${skill.recheck.rounds.map((round) => `<li>${recheckLabels[round.mode]} · ${skillLabels[round.assessment.status]}
+                                ${evidenceList(round.evidence)}</li>`).join("")}</ul></details>` : ""}
+                        ${needed.length ? `<p>Перевір ці передумови, щоб уточнити причину труднощів.</p><ul class="skill-dependencies">${needed.map((dependency) => dependencyNote(dependency, report)).join("")}</ul>` : ""}
+                        ${followupAction(skill, report, disagreement)}
                     </details>`;
                 }).join("")}
                 ${row.checks.map((check) => `<details class="skill-detail" data-mixed-check="${check.question.templateId}">
                     <summary><span>${esc(check.label)}</span><b>${check.skipped ? "Завдання пропущено" : "Помилка в комбінованому завданні"}</b></summary>
                     <p>Це завдання поєднує кілька навичок. Нижче їхні окремі результати.</p>
-                    <ul class="skill-dependencies">${check.outcomes.map((skill) => dependencyNote(skill, report)).join("")}</ul>
+                    <ul class="skill-dependencies">${(check.targets.length ? check.targets : check.outcomes).map((skill) => dependencyNote(skill, report)).join("")}</ul>
                     ${check.outcomes.every((skill) => skill.status === "confirmed") ? `<p>${esc(check.application)}</p>
                         ${check.integration ? `<div data-related-outcome="${check.integration.id}"><strong>${skillLabels[check.integration.status]}</strong>
                         ${evidenceList(check.integration.evidence)}${followupAction(check.integration, report)}</div>` : ""}` : ""}
@@ -597,10 +640,30 @@ function withFollowupLock(skill, run) {
     return navigator.locks?.request("soup-followup-" + skill, run) ?? run();
 }
 
-function startFollowup(technology, skillId) {
+function startFollowup(technology, skillId, mode) {
     return withFollowupLock(skillId, () => {
         if (selectedTechnology?.key !== technology || currentAttempt(technology).kind !== "completed") return;
         const skill = currentCoverage().outcomes.get(skillId);
+        if (mode) {
+            if (!Object.hasOwn(recheckLabels, mode) || !skill) return;
+            const active = skill.recheck.active;
+            const question = active?.next ?? skill.recheck.first;
+            if (!question || skill.pending) return showStoredResult();
+            const stored = readSaved("rechecks", skillId, []);
+            const rounds = Array.isArray(stored) ? [...stored] : [];
+            const round = active ? { ...rounds.at(-1) } : { startedAt: Date.now(), mode, items: [] };
+            const record = active?.pending ? round.items.find((item) => item.question.templateId === question.templateId)
+                : coverageTools.issueFollowup(question);
+            if (!record) return showStoredResult();
+            if (!active?.pending) {
+                round.items = [...round.items, record];
+                if (active) rounds[rounds.length - 1] = round;
+                else rounds.push(round);
+                if (!writeSaved("rechecks", skillId, rounds)) return showStoredResult();
+            }
+            followup = { technology, skillId, label: skill.label, question: record.question, round: round.startedAt, mode: round.mode };
+            return renderFollowup();
+        }
         if (!skill?.next) return showStoredResult();
         const record = skill.pending ? readSaved("followup", skill.next.templateId, null) : coverageTools.issueFollowup(skill.next);
         if (!record || (!skill.pending && !writeSaved("followup", skill.next.templateId, record))) return showStoredResult();
@@ -610,11 +673,11 @@ function startFollowup(technology, skillId) {
 }
 
 function renderFollowup() {
-    const { question, label } = followup;
+    const { question, label, mode } = followup;
     const name = technologies[question.technology].name;
     setBack("followup-result");
     layout(`<div class="test-wrap ${question.code ? "has-code" : ""}">
-        <div class="progress-row"><span>${name} · ${esc(question.topic)}</span><span>Доперевірка навички</span></div>
+        <div class="progress-row"><span>${name} · ${esc(question.topic)}</span><span>${mode ? recheckLabels[mode] : "Доперевірка навички"}</span></div>
         ${questionForm(question, { technology: question.technology, tag: label, backLabel: "До карти", followup: true })}</div>`);
 }
 
@@ -637,10 +700,31 @@ function submitFollowup(skipped) {
     return withFollowupLock(active.skillId, () => {
         if (followup !== active) return;
         const id = active.question.templateId;
+        if (active.mode) {
+            const rounds = readSaved("rechecks", active.skillId, []);
+            const round = Array.isArray(rounds) && rounds.at(-1);
+            if (round?.startedAt !== active.round || round.completedAt || round.items.at(-1)?.question.templateId !== id) {
+                return finishFollowupView(active.skillId);
+            }
+            const record = round.items.at(-1);
+            const next = coverageTools.finishFollowup(record, selected, skipped);
+            if (!next) {
+                if (record.response) finishFollowupView(active.skillId);
+                return;
+            }
+            round.items[round.items.length - 1] = next;
+            if (!currentCoverage({ id: active.skillId, rounds }).outcomes.get(active.skillId)?.recheck.active) {
+                round.completedAt = next.response.answeredAt;
+            }
+            if (!writeSaved("rechecks", active.skillId, rounds)) {
+                return showStorageWarning("Не вдалося зберегти відповідь. Спробуй ще раз.");
+            }
+            return finishFollowupView(active.skillId);
+        }
         const record = readSaved("followup", id, null);
         const next = coverageTools.finishFollowup(record, selected, skipped);
         if (!next && !record?.response) return;
-        if (next) writeSaved("followup", id, next);
+        if (next && !writeSaved("followup", id, next)) return showStorageWarning("Не вдалося зберегти відповідь. Спробуй ще раз.");
         finishFollowupView(active.skillId);
     });
 }
@@ -662,7 +746,7 @@ function openPractice(topicId, form = "practice", notice = "") {
         (form === "benchmark" && topicId !== pilotAssignment)) return;
     const attempt = currentAttempt(technology.key);
     const report = attempt.kind === "completed" && completedReport(technology, attempt);
-    const topic = report?.version >= ALGORITHM_VERSION && currentCoverage().topics.get(topicId);
+    const topic = report?.version >= SKILL_REPORT_VERSION && currentCoverage().topics.get(topicId);
     if (!topic || !report.attemptId) return;
     setBack("practice-result");
     practiceView = { topicId, form, attemptId: report.attemptId };
@@ -717,7 +801,7 @@ function practiceAction(action) {
     const view = practiceView;
     if (!view) return;
     const { form, topicId, attemptId } = view;
-    return withFollowupLock(form === "benchmark" ? "practice-pilot" : "practice-" + topicId, () => {
+    return withFollowupLock(form === "benchmark" ? "practice-pilot" : "practice-" + topicId, async () => {
         if (practiceView !== view || selectedTechnology?.key !== topicId.split("/")[0]) return;
         const isPilot = form === "benchmark";
         const kind = isPilot ? "pilot" : "practice";
@@ -729,7 +813,25 @@ function practiceAction(action) {
         if (action === "freeze-pilot" && isPilot && !validPrediction(prediction)) {
             const topic = currentCoverage().topics.get(topicId);
             const current = practiceDecision(topic, readSaved("practice", topicId, null), attemptId);
-            writeSaved("pilot", key, { attemptId, prediction: freezePrediction(topicId, current) });
+            const primary = currentAttempt(selectedTechnology.key);
+            const state = primary.session;
+            const durationMs = Date.parse(state?.completedAt) - Date.parse(state?.startedAt);
+            let edition;
+            try {
+                edition = await coverageTools.instrumentRevisions(coverageCatalog);
+            } catch {
+                return openPractice(topicId, form, "Не вдалося зафіксувати редакцію діагностики. Спробуй ще раз.");
+            }
+            if (practiceView !== view) return;
+            const frozen = freezePrediction(topicId, current, {}, {
+                ...edition, primaryVersion: state?.originalVersion ?? primary.result?.primaryVersion ?? state?.version ?? primary.result?.version,
+                answerCount: state?.answers.length ?? null,
+                durationMs: Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : null,
+                seed: state?.seed ?? primary.result?.seed ?? null,
+            });
+            if (!frozen || !writeSaved("pilot", key, { attemptId, prediction: frozen })) {
+                return openPractice(topicId, form, "Не вдалося зберегти запис маршруту. Спробуй ще раз.");
+            }
         } else if (action === "export-solution" && matches && validSubmission(submission)) {
             return exportRecord(submission);
         } else if (action === "export-prediction" && isPilot && matches) {
@@ -788,7 +890,7 @@ function learningRouteScreen(returnTechnology = null) {
     selectedTechnology = null;
     const snapshots = Object.values(technologies).map((technology) => ({ technology, attempt: currentAttempt(technology.key) }));
     const hasCurrentReport = snapshots.some(({ attempt }) => attempt.kind === "completed" &&
-        (attempt.result?.version ?? attempt.session?.version) >= ALGORITHM_VERSION);
+        (attempt.result?.version ?? attempt.session?.version) >= SKILL_REPORT_VERSION);
     const show = () => learningRouteScreen(returnTechnology);
     const retry = returnTechnology ? "route-from-result" : "later";
     if (hasCurrentReport && !coverageCatalog) return loadScreen(prepareCoverage, show, retry, returnTechnology ?? "");
@@ -802,8 +904,8 @@ function learningRouteScreen(returnTechnology = null) {
         let summary = "Пройди діагностику, щоб отримати список навичок для опрацювання.";
         if (attempt.kind === "active") summary = "Продовж розпочату діагностику.";
         if (attempt.kind === "blocked") summary = "Дані цієї спроби недоступні.";
-        if (report && report.version < ALGORITHM_VERSION) summary = "Доступний збережений звіт попередньої версії.";
-        if (report && report.version >= ALGORITHM_VERSION) {
+        if (report && report.version < SKILL_REPORT_VERSION) summary = "Доступний збережений звіт попередньої версії.";
+        if (report && report.version >= SKILL_REPORT_VERSION) {
             const rows = report.topics.map((topic) => coverage.topics.get(technology.key + "/" + topic.slug)).filter(Boolean);
             const decisions = rows.map((row) => practiceDecision(row, readSaved("practice", row.id, null), report.attemptId));
             const study = decisions.filter((item) => item.decision === "study").length;
@@ -883,7 +985,7 @@ document.addEventListener("click", (event) => {
     if (action === "back") back();
     if (action === "later") learningRouteScreen();
     if (action === "route-from-result") learningRouteScreen(element.dataset.tech || selectedTechnology?.key);
-    if (action === "check-skill") startFollowup(element.dataset.tech, element.dataset.skill);
+    if (action === "check-skill") startFollowup(element.dataset.tech, element.dataset.skill, element.dataset.mode);
     if (action === "skip-followup") submitFollowup(true);
     if (action === "followup-result") finishFollowupView(followup?.skillId);
     if (action === "open-practice") openPractice(element.dataset.topic);

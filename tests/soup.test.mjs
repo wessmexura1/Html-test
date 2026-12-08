@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { evaluateTopic, nextStep, scoreAnswer, consistencyOf, limitsFor, technologyResult, formatScore, chooseQuestion, bankEvidenceCapacity } from '../soupEngine.mjs';
-import { makeBank, instantiate } from '../questionBank.mjs';
+import { assessmentRevision, makeBank, instantiate, questionRevision, restoreQuestionVariant } from '../questionBank.mjs';
 import html from '../questionData.mjs';
 import css from '../cssQuestionData.mjs';
 import git from '../gitQuestionData.mjs';
@@ -17,6 +18,49 @@ const evidence = (sequence) => sequence.map(([difficulty, score, skill, extra = 
     transfer: false, selected: ['a'], ...extra,
 }));
 const core = [['medium', 1], ['hard', 1], ['medium', 1], ['hard', 1]];
+
+test('reordering authored questions preserves stable IDs, keys and skill interpretation', () => {
+    for (const [key, data] of technologies) {
+        const original = makeBank({ key, data });
+        const reordered = makeBank({ key, data: data.map((topic) => ({
+            ...topic, easy: topic.easy.toReversed(), medium: topic.medium.toReversed(), hard: topic.hard.toReversed(),
+        })) });
+        const byId = new Map(reordered.map((q) => [q.templateId, q]));
+        for (const question of original) {
+            const match = byId.get(question.templateId);
+            assert.equal(questionRevision(match), questionRevision(question), question.templateId);
+            assert.equal(assessmentRevision(match), assessmentRevision(question), question.templateId);
+        }
+    }
+});
+
+test('selectable formats and chance of a full uniform guess are distinct from difficulty', () => {
+    const bank = makeBank({ key: 'html', data: html });
+    const easy = bank.find((q) => q.difficulty === 'easy');
+    const medium = bank.find((q) => q.difficulty === 'medium');
+    const strict = bank.find((q) => q.difficulty === 'hard' && q.responseType === 'multiple-choice');
+    assert.equal(easy.guessProbability, 0.25);
+    assert.equal(medium.guessProbability, 0.1);
+    assert.equal(strict.guessProbability, 1 / 15);
+    assert.equal(strict.scoringMode, 'strict');
+});
+
+test('all generated map variants retain the key, distractor identity and context', () => {
+    const question = makeBank({ key: 'javascript', data: javascript }).find((q) => q.templateId === 'javascript-js-arrays-hard-0');
+    const variants = new Set();
+    for (let i = 0; i < 6; i++) {
+        const generated = instantiate(question, () => (i + 0.5) / 6);
+        const rendered = restoreQuestionVariant(question, generated.parameters);
+        const output = [];
+        runInNewContext(generated.code, { console: { log: (...args) => output.push(args.join(' ')) } });
+        variants.add(generated.code);
+        assert.equal(output[0], generated.options.find((item) => generated.correctIds.includes(item.id)).text);
+        assert.equal(new Set(generated.options.map(({ text }) => text)).size, 4);
+        assert.equal(questionRevision(rendered), questionRevision(generated));
+        assert.equal(assessmentRevision(generated), assessmentRevision(question));
+    }
+    assert.equal(variants.size, 6);
+});
 const withConsistency = (answers) => {
     for (const answer of answers.slice(0, 2)) {
         answer.consistencyGroupId = 'sample/verified';

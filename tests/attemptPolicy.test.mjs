@@ -15,7 +15,7 @@ function memoryStorage(initial = {}) {
 
 const savedSession = (key, attemptId = 'first') => ({
     version: 2, technologyKey: key, attemptId, startedAt: 'today',
-    queue: [{ id: 'q1', prompt: 'Питання?', options: [], correctIds: [] }],
+    queue: [{ id: 'q1', prompt: 'Питання?', options: [{ id: 'right', text: 'Так' }], correctIds: ['right'] }],
     questionIndex: 0, answers: [], drafts: {}, stopped: {}, revisions: [], extraTopics: [], completedAt: null,
 });
 
@@ -92,4 +92,25 @@ test('a matching historical archive restores a completed attempt without reopeni
     assert.deepEqual(attemptState(storage, 'css', 4), { kind: 'completed', session, result: report });
     assert.equal(claimAttempt(storage, 'css', 4, savedSession('css', 'new')), false);
     assert.equal(storage.getItem('soup-v4-session-css'), '{corrupt session');
+});
+
+test('a current attempt cannot store duplicate or foreign responses', () => {
+    const technology = 'css';
+    const templateId = 'css-box-model-medium-1';
+    const id = 'first:' + templateId;
+    const state = { ...savedSession(technology), version: 5 };
+    state.queue = [{ ...state.queue[0], id, templateId }];
+    const storage = memoryStorage();
+    assert.equal(claimAttempt(storage, technology, 5, state), true);
+    const answer = { id, questionId: id, templateId, selected: ['right'], skipped: false };
+    state.answers = [answer, answer];
+    assert.equal(saveAttempt(storage, technology, 5, state), false);
+    state.answers = [{ ...answer, selected: ['unrecognized'] }];
+    assert.equal(saveAttempt(storage, technology, 5, state), false);
+    state.answers = [{ ...answer, templateId: 'some-other-template' }];
+    assert.equal(saveAttempt(storage, technology, 5, state), false);
+    state.answers = [answer];
+    state.questionIndex = 1;
+    state.completedAt = 'later';
+    assert.equal(saveAttempt(storage, technology, 5, state), true);
 });

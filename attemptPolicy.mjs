@@ -1,3 +1,5 @@
+import { validAnswerSelection } from './soupEngine.mjs';
+
 // The app has no account or server-side identity. This policy applies per browser origin.
 export const attemptLockKey = (technology) => `soup-one-attempt-${technology}`;
 export const savedKey = (kind, technology, version) => `soup-v${version}-${kind}-${technology}`;
@@ -13,11 +15,31 @@ function validSession(session, technology, version) {
         !Array.isArray(session.queue) || !session.queue.length || !Array.isArray(session.answers) ||
         !Number.isInteger(session.questionIndex) || session.questionIndex < 0 || session.questionIndex > session.queue.length ||
         !session.drafts || !session.stopped || !Array.isArray(session.revisions) || !Array.isArray(session.extraTopics)) return false;
-    const ids = new Set(session.queue.map((item) => item?.id));
-    return ids.size === session.queue.length && session.queue.every((item) =>
+    const questions = new Map(session.queue.map((item) => [item?.id, item]));
+    if (questions.size !== session.queue.length || !session.queue.every((item) =>
         typeof item?.id === 'string' && typeof item.prompt === 'string' &&
-        Array.isArray(item.options) && Array.isArray(item.correctIds)) &&
-        session.answers.every((answer) => ids.has(answer?.id) && Array.isArray(answer.selected));
+        Array.isArray(item.options) && item.options.every((option) => typeof option?.id === 'string') &&
+        Array.isArray(item.correctIds))) return false;
+    const answered = new Set(session.answers.map((answer) => answer?.id));
+    if (answered.size !== session.answers.length || !session.answers.every((answer) => {
+        const question = questions.get(answer?.id);
+        return question && validAnswerSelection(question, answer.selected, answer.skipped ?? false);
+    })) return false;
+    if (session.version < 5) return true;
+    const templates = new Set(session.queue.map((question) => question.templateId));
+    return Number.isSafeInteger(session.storageRevision ?? 0) && (session.storageRevision ?? 0) >= 0 &&
+        templates.size === session.queue.length && session.queue.every((question) => {
+        const ids = new Set(question.options.map((option) => option?.id));
+        const keys = new Set(question.correctIds);
+        return typeof question.templateId === 'string' && question.templateId.startsWith(technology + '-') &&
+            question.id === `${session.attemptId}:${question.templateId}` &&
+            ids.size === question.options.length && question.options.every((option) => typeof option?.id === 'string' && typeof option.text === 'string') &&
+            keys.size > 0 && keys.size === question.correctIds.length && question.correctIds.every((id) => ids.has(id));
+    }) && session.answers.every((answer) => typeof answer.skipped === 'boolean' &&
+        questions.get(answer.id).templateId === answer.templateId && answer.questionId === answer.id) &&
+        session.queue.every((question, index) => answered.has(question.id) === (index < answered.size)) &&
+        session.questionIndex <= answered.size && (!session.completedAt ||
+            (answered.size === session.queue.length && session.questionIndex === session.queue.length));
 }
 
 export function attemptState(storage, technology, version) {
@@ -32,7 +54,10 @@ export function attemptState(storage, technology, version) {
     const saved = parseStored(sessionRaw);
     let session = validSession(saved, technology, version) ? saved : null;
     const report = parseStored(resultRaw);
-    let result = report?.technology === technology && Array.isArray(report.topics) ? report : null;
+    const lockId = parseStored(lock)?.attemptId;
+    if (session && lockId && lockId !== session.attemptId) session = null;
+    let result = report?.technology === technology && Array.isArray(report.topics) &&
+        (!report.attemptId || ((!lockId || lockId === report.attemptId) && (!session || session.attemptId === report.attemptId))) ? report : null;
     if (!session || (session.completedAt && !result)) {
         const attemptId = session?.attemptId ?? result?.attemptId ?? parseStored(lock)?.attemptId;
         for (let revision = version; revision >= 2; revision--) {
@@ -55,7 +80,7 @@ export function attemptState(storage, technology, version) {
 }
 
 export function claimAttempt(storage, technology, version, state) {
-    if (attemptState(storage, technology, version).kind !== 'available') return false;
+    if (!validSession(state, technology, version) || attemptState(storage, technology, version).kind !== 'available') return false;
     const sessionKey = savedKey('session', technology, version);
     storage.setItem(sessionKey, JSON.stringify(state));
     try {
@@ -72,7 +97,7 @@ export function claimAttempt(storage, technology, version, state) {
 export function saveAttempt(storage, technology, version, state) {
     const { kind, session } = attemptState(storage, technology, version);
     const revision = state.storageRevision ?? 0;
-    if (kind !== 'active' || session.attemptId !== state.attemptId ||
+    if (kind !== 'active' || session.attemptId !== state.attemptId || !validSession(state, technology, version) ||
         (session.storageRevision ?? 0) !== revision) return false;
     storage.setItem(savedKey('session', technology, version), JSON.stringify({ ...state, storageRevision: revision + 1 }));
     state.storageRevision = revision + 1;

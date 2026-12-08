@@ -1,40 +1,62 @@
-import { ALGORITHM_VERSION, limitsFor, evaluateTopic, scoreAnswer, technologyResult, bankEvidenceCapacity } from './soupEngine.mjs';
-import { makeBank, instantiate, sameQuestionContent } from './questionBank.mjs';
-import { selectSkillQuestion, summarizeSkillTopic } from './skillEvidence.mjs';
+import { ALGORITHM_VERSION, SKILL_REPORT_VERSION, limitsFor, evaluateTopic, validAnswerSelection, technologyResult, bankEvidenceCapacity } from './soupEngine.mjs';
+import { makeBank, instantiate, matchesIssuedQuestion, restoreQuestionVariant, sameQuestionContent } from './questionBank.mjs';
+import { observedResponse, selectSkillQuestion, summarizeSkillTopic } from './skillEvidence.mjs';
+
+const assessmentKeys = ['coreSkillId', 'outcomeId', 'skillContext', 'skillApplied', 'cognitiveLevel',
+    'skillActivity', 'misconceptionIds', 'relatedOutcomes'];
+
+function sessionAnswer(question, selected, skipped, attemptNumber, timestamp) {
+    return {
+        id: question.id, questionId: question.id, templateId: question.templateId,
+        slug: question.slug, difficulty: question.difficulty, microSkill: question.microSkill,
+        coreSkillId: question.coreSkillId, skillContext: question.skillContext, skillApplied: question.skillApplied,
+        skillActivity: question.skillActivity, ...observedResponse(question, selected, skipped),
+        attemptNumber, parameters: question.parameters, timestamp,
+        consistencyGroupId: question.consistencyGroupId, consistencyClaims: question.consistencyClaims,
+    };
+}
 
 function migrateActiveSession(saved, bank) {
-    if (!saved || saved.version === ALGORITHM_VERSION || saved.completedAt) return saved;
-    if (![2, 3].includes(saved.version)) throw new Error(`Unsupported diagnostic session version: ${saved.version}`);
+    if (!saved || (saved.completedAt && saved.version < ALGORITHM_VERSION)) return saved;
+    if (saved.version < 2 || saved.version > ALGORITHM_VERSION) throw new Error(`Unsupported diagnostic session version: ${saved.version}`);
     const migrated = structuredClone(saved);
     const current = new Map(bank.map((q) => [q.templateId, q]));
     for (const question of migrated.queue) {
         const item = current.get(question.templateId);
-        const matched = sameQuestionContent(item, question) ? item : null;
-        question.coreSkillId = matched?.coreSkillId;
-        question.skillApplied = matched?.skillApplied;
-        question.skillContext = matched?.skillContext;
+        const matches = saved.version < SKILL_REPORT_VERSION
+            ? item && sameQuestionContent(restoreQuestionVariant(item, question.parameters), question)
+            : matchesIssuedQuestion(item, question, { legacyCore: saved.version === SKILL_REPORT_VERSION });
+        if (matches) {
+            for (const key of assessmentKeys) {
+                if (item[key] === undefined) delete question[key];
+                else question[key] = item[key];
+            }
+        } else {
+            for (const key of assessmentKeys) delete question[key];
+        }
     }
     const questions = new Map(migrated.queue.map((question) => [question.id, question]));
+    const answered = new Map();
     for (const answer of migrated.answers) {
         const question = questions.get(answer.id);
-        if (!question) throw new Error(`Cannot migrate answer without question: ${answer.id}`);
-        answer.score = answer.skipped ? null : scoreAnswer(question, answer.selected);
-        answer.coreSkillId = question.coreSkillId;
-        answer.skillApplied = question.skillApplied;
-        answer.skillContext = question.skillContext;
+        if (!question || answered.has(answer.id) || !validAnswerSelection(question, answer.selected, answer.skipped)) {
+            throw new Error(`Invalid saved response: ${answer.id}`);
+        }
+        answered.set(answer.id, sessionAnswer(question, answer.selected, answer.skipped, migrated.attemptNumber, answer.timestamp));
     }
-    // Retain already issued questions and discard v3 scoring stops. A topic can
-    // continue under the new rules wherever there is room in its original budget.
-    migrated.stopped = {};
+    migrated.answers = migrated.queue.map(({ id }) => answered.get(id)).filter(Boolean);
+    if (saved.version !== ALGORITHM_VERSION) {
+        migrated.stopped = {};
+        migrated.originalVersion = saved.version;
+    }
     migrated.version = ALGORITHM_VERSION;
     return migrated;
 }
 
 export class DiagnosticSession {
-    constructor(technology, { history = [], random = Math.random, saved = null } = {}) {
+    constructor(technology, { history = [], random, seed, saved = null } = {}) {
         this.technology = technology;
         this.bank = makeBank(technology);
-        this.random = random;
         this.history = history;
         this.limits = limitsFor(technology.data.length);
         this.state = migrateActiveSession(saved, this.bank) || {
@@ -43,6 +65,14 @@ export class DiagnosticSession {
             startedAt: new Date().toISOString(), questionIndex: 0, queue: [], answers: [],
             drafts: {}, extraTopics: [], stopped: {}, revisions: [], completedAt: null,
         };
+        if (!this.state.completedAt) {
+            this.state.seed ??= (seed ?? parseInt(this.state.attemptId.slice(0, 8), 16)) >>> 0;
+            this.state.randomState ??= this.state.seed;
+        }
+        this.random = random ?? (() => {
+            this.state.randomState = (Math.imul(this.state.randomState, 1664525) + 1013904223) >>> 0;
+            return this.state.randomState / 2 ** 32;
+        });
         if (!saved || saved.version !== this.state.version) technology.data.forEach((topic) => this.schedule(topic));
         if (!this.current && !this.state.completedAt) this.scheduleDeferredExtra();
     }
@@ -97,49 +127,38 @@ export class DiagnosticSession {
 
     submit(selected, skipped = false) {
         const question = this.current;
-        if (!question || (!skipped && (!selected.length || selected.length > question.correctIds.length || new Set(selected).size !== selected.length || selected.some((id) => !question.options.some((o) => o.id === id))))) return false;
+        if (!question || this.state.completedAt || !validAnswerSelection(question, skipped ? [] : selected, skipped)) return false;
         const state = this.state;
         const old = state.answers.find((a) => a.id === question.id);
         const same = old && old.skipped === skipped && (skipped ||
             (old.selected.length === selected.length && selected.every((id) => old.selected.includes(id))));
-        if (!same) {
-            if (old) {
-                // Follow-up items already issued are still evidence in their own
-                // right. Keep them and their budget slots when a reply is edited.
-                state.revisions.push({ timestamp: new Date().toISOString(), answers: [old] });
-                state.answers = state.answers.filter((a) => a.id !== question.id);
-            }
-            const answer = {
-                id: question.id, questionId: question.id, templateId: question.templateId,
-                slug: question.slug, difficulty: question.difficulty, microSkill: question.microSkill,
-                coreSkillId: question.coreSkillId, skillContext: question.skillContext, skillApplied: question.skillApplied,
-                selected: skipped ? [] : [...selected], score: skipped ? null : scoreAnswer(question, selected), skipped,
-                attemptNumber: state.attemptNumber, parameters: question.parameters,
-                consistencyGroupId: question.consistencyGroupId, consistencyClaims: question.consistencyClaims,
-                timestamp: new Date().toISOString(),
-            };
+        if (old && !same) return false;
+        if (!old) {
+            const answer = sessionAnswer(question, selected, skipped, state.attemptNumber, new Date().toISOString());
             state.answers.push(answer);
-            // Keep evidence in presentation order after edits, not in time-of-last-edit order.
-            state.answers.sort((a, b) => state.queue.findIndex((q) => q.id === a.id) - state.queue.findIndex((q) => q.id === b.id));
             state.drafts[question.id] = answer.selected;
             this.schedule(this.technology.data.find((t) => t.slug === question.slug));
         }
         state.questionIndex++;
         if (!this.current) this.scheduleDeferredExtra();
-        // Revising an answer can append a replacement question to a finished attempt.
-        // Such an attempt must remain resumable until the replacement is answered.
         state.completedAt = this.current ? null : new Date().toISOString();
-        return { revised: Boolean(old && !same) };
+        return true;
     }
 
     result() {
-        if (this.state.version < ALGORITHM_VERSION) return this.legacyResult();
+        if (this.state.version < SKILL_REPORT_VERSION) return this.legacyResult();
+        const version = this.state.version;
         const questionIndex = new Map(this.state.queue.map((q) => [q.id, q]));
-        const topics = this.technology.data.map((topic) => summarizeSkillTopic(this.technology.key, topic, this.state.answers, questionIndex));
+        const topics = this.technology.data.map((topic) => summarizeSkillTopic(this.technology.key, topic, this.state.answers, questionIndex, version));
         const skills = topics.flatMap((topic) => topic.skills);
         return {
-            version: ALGORITHM_VERSION, technology: this.technology.key, attemptId: this.state.attemptId,
+            version, technology: this.technology.key, attemptId: this.state.attemptId,
             completedAt: this.state.completedAt, topics, totalSkills: skills.length,
+            ...(version >= ALGORITHM_VERSION && {
+                issuedTemplateIds: this.state.queue.map(({ templateId }) => templateId),
+                seed: this.state.seed,
+                primaryVersion: this.state.originalVersion ?? version,
+            }),
             confirmedSkills: skills.filter((skill) => skill.status === 'confirmed').length,
             readyTopics: topics.filter((topic) => topic.recommendation === 'skip-core').length,
         };

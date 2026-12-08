@@ -1,6 +1,61 @@
 // Single-choice scenarios reserved for assessment after the main attempt.
 // The first option is the key. The UI shuffles all options on issuance.
 export const followupItems = {
+    'border-fit-container': [
+        'Блок .chip є дочірнім елементом .panel. Яке оголошення додати, щоб зовнішня ширина .chip разом із рамкою не перевищила ширину контейнера?',
+        '.panel { width: 200px; }\n.panel > .chip {\n  width: 100%;\n  padding: 0 12px;\n  border: 1px solid;\n}',
+        'box-sizing: border-box;', 'max-width: 100%;', 'overflow: hidden;', 'display: flow-root;',
+    ],
+    'border-padding-invariant': [
+        'Як зміняться ширина вмісту й зовнішня ширина блока, якщо за горизонтального письма збільшити padding-inline з 10px до 20px?',
+        '.card {\n  box-sizing: border-box;\n  width: 160px;\n  padding-inline: 10px;\n  border: 2px solid;\n}',
+        'Вміст звузиться на 20px, зовнішня ширина не зміниться.',
+        'Вміст збереже ширину, зовнішня ширина зросте на 20px.',
+        'Вміст звузиться на 10px, зовнішня ширина не зміниться.',
+        'Вміст і весь блок звузяться на 20px.',
+    ],
+    'effect-read-props': [
+        'Функцію subscribe імпортовано з модуля. Який список залежностей охоплює всі реактивні значення, які читає effect?',
+        'function Feed({ roomId, enabled }) {\n  useEffect(() => {\n    if (enabled) return subscribe(roomId);\n  }, /* список */);\n  return null;\n}',
+        '[enabled, roomId]', '[enabled]', '[roomId]', '[]',
+    ],
+    'effect-rerender-only': [
+        'Підписка активна після монтування, StrictMode вимкнено. Батько змінив лише theme, Feed повторно відрендерився. Що станеться з підпискою?',
+        'function Feed({ roomId, theme }) {\n  useEffect(() => subscribe(roomId), [roomId]);\n  return <p className={theme}>Повідомлення</p>;\n}',
+        'Підписка залишиться активною без повторного виклику subscribe.',
+        'Попередня підписка завершиться і створиться нова для того самого roomId.',
+        'Попередня підписка завершиться, а нова з’явиться лише після зміни roomId.',
+        'React створить ще одну підписку для того самого roomId без очищення попередньої.',
+    ],
+    'filter-predicate': [
+        'Як отримати всі записи з quantity більше нуля в початковому порядку?',
+        'const rows = [{ quantity: 0 }, { quantity: 3 }, { quantity: 1 }];',
+        'rows.filter(row => row.quantity > 0)',
+        'rows.find(row => row.quantity > 0)',
+        'rows.map(row => row.quantity > 0)',
+        'rows.filter(row => row.quantity >= 0)',
+    ],
+    'filter-empty': [
+        'Які значення матимуть три змінні після виконання коду?',
+        'const source = [4, 8];\nconst matches = source.filter(n => n > 10);\nconst count = matches.length;\nconst same = matches === source;',
+        'matches = [], count = 0, same = false.',
+        'matches = undefined, count = 0, same = false.',
+        'matches = [4, 8], count = 2, same = true.',
+        'matches = [], count = 0, same = true.',
+    ],
+    'copy-shared-field': [
+        'Яким рядком замінити створення draft, щоб зміна draft[0].qty не змінювала rows[0].qty?',
+        'const rows = [{ qty: 1 }];\nconst draft = [...rows];\ndraft[0].qty = 5;',
+        'const draft = rows.map(row => ({ ...row }));',
+        'const draft = [...rows];',
+        'const draft = rows.slice();',
+        'const draft = rows.filter(() => true);',
+    ],
+    'copy-replace-element': [
+        'Які значення виведе код після заміни першого елемента копії?',
+        'const saved = [{ qty: 1 }];\nconst draft = [...saved];\ndraft[0] = { qty: 7 };\nconsole.log(saved[0].qty, draft[0].qty);',
+        '1 7', '7 7', '1 1', '7 1',
+    ],
     'label-wrapped': [
         "Який варіант дає полю видимий пов’язаний підпис без атрибута 'id'?",
         '',
@@ -331,6 +386,54 @@ export const followupItems = {
 
 // Editorial rationale for each option in the same order as its question.
 export const followupRationales = {
+    'border-fit-container': [
+        'За border-box ширина 100% охоплює вміст, внутрішні відступи й рамку.',
+        'max-width за content-box обмежує ширину вмісту, до якої додаються відступи й рамка.',
+        'overflow може обрізати вміст. Зовнішній розмір від цього не змінюється.',
+        'flow-root створює новий контекст форматування. Сам розрахунок ширини лишається за content-box.',
+    ],
+    'border-padding-invariant': [
+        'За border-box ширина рамки фіксована. Кожен бік padding збільшується на 10px, тож область вмісту втрачає 20px.',
+        'Це відповідало б розрахунку з фіксованою шириною вмісту за content-box.',
+        'padding-inline має два боки, тому зміни лише на 10px недостатньо.',
+        'Відступи вміщуються у задані 160px. Ширина рамки не звужується.',
+    ],
+    'effect-read-props': [
+        'Callback читає enabled у перевірці та roomId при встановленні підписки. Обидва значення надходять із props.',
+        'Зміна roomId при enabled=true залишила б попередню підписку.',
+        'Зміна enabled має встановити або прибрати підписку навіть за того самого roomId.',
+        'Порожній список не синхронізує підписку зі змінами цих props.',
+    ],
+    'effect-rerender-only': [
+        'theme впливає на розмітку і не читається в effect. roomId зберіг значення, тому effect не перезапускається.',
+        'Повторний рендер сам по собі не запускає effect із незмінним списком залежностей.',
+        'Очищення для активної підписки потрібне при демонтажі або перед повторним запуском effect після зміни залежності.',
+        'Зміна theme не викликає нового subscribe, тому друга підписка не створюється.',
+    ],
+    'filter-predicate': [
+        'filter повертає всі початкові записи, для яких перевірка істинна, у їхньому порядку.',
+        'find повертає тільки перший відповідний запис.',
+        'map створює масив булевих результатів, а не відібраних записів.',
+        'Умова >= включає запис із quantity = 0.',
+    ],
+    'filter-empty': [
+        'За відсутності збігів filter повертає новий порожній масив.',
+        'undefined повертає find без збігу. filter повертає масив.',
+        'Вихідні елементи залишаються у source і не потрапляють у matches.',
+        'Порожній результат має власне посилання та не збігається з source.',
+    ],
+    'copy-shared-field': [
+        'map створює новий масив, а spread для кожного запису відокремлює об’єкт із полем qty.',
+        'Spread масиву копіює посилання на запис, тому qty змінюється в обох масивах.',
+        'slice відокремлює лише масив, не його об’єктні елементи.',
+        'filter зберігає посилання на відібраний запис.',
+    ],
+    'copy-replace-element': [
+        'Присвоєння елемента змінює позицію у draft. Позиція у saved зберігає попередній об’єкт.',
+        'Спільний об’єкт змінився б у разі запису його властивості, а тут записано новий об’єкт у позицію копії.',
+        'Позиція draft отримує об’єкт із qty = 7.',
+        'Заміна відбувається тільки в draft, тому saved[0].qty лишається 1.',
+    ],
     'label-wrapped': [
         'label без for бере вкладений labelable-елемент.',
         'for посилається на id, а не name.',

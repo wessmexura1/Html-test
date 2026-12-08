@@ -1,60 +1,54 @@
-import { additionalOutcomes, coreFollowups, mixedChecks, optionalOutcomes, prerequisites } from './coverageProfiles.mjs';
+import { mixedChecks } from './coverageProfiles.mjs';
 import { followupItems } from './followupItems.mjs';
-import { instantiate, makeBank, questionRevision, sameQuestionContent } from './questionBank.mjs';
-import { skillStatus } from './skillEvidence.mjs';
-import { contextFor, coreSkillsFor } from './skillProfiles.mjs';
-import { scoreAnswer } from './soupEngine.mjs';
+import { assessmentRevision, diagnosticMetadata, instantiate, makeBank, matchesIssuedQuestion, questionRevision, questionVariants, restoreQuestionVariant, sameQuestionContent } from './questionBank.mjs';
+import { observedResponse, preferredQuestions, QUESTION_PRIORITY, skillAssessment } from './skillEvidence.mjs';
+import { contextFor, topicSkillsFor } from './skillProfiles.mjs';
+import { ALGORITHM_VERSION, limitsFor, SCORING_REVISION, SKILL_REPORT_VERSION, validAnswerSelection } from './soupEngine.mjs';
+import { PRACTICE_REVISION, practiceTasks } from './practiceTasks.mjs';
+
+export { misconceptionLabels } from './questionBank.mjs';
 
 export const MAX_FOLLOWUPS = 3;
-export const FOLLOWUP_VERSION = 1;
-const difficultyFor = { e: 'easy', m: 'medium', h: 'hard' };
-const split = (value) => value ? value.split(' ') : [];
+export const FOLLOWUP_VERSION = 2;
 
 export function createCoverageCatalog(technologies) {
-    const catalog = { topics: new Map(), outcomes: new Map(), questions: new Map(), mixed: new Map() };
+    const catalog = { topics: new Map(), outcomes: new Map(), questions: new Map(), mixed: new Map(), banks: new Map() };
     const usedReserved = new Set();
     for (const technology of Object.values(technologies)) {
         const key = technology.key;
         const bank = new Map(makeBank(technology).map((question) => [question.templateId, question]));
+        catalog.banks.set(key, bank);
         for (const topic of technology.data) {
             const topicId = key + '/' + topic.slug;
             const outcomeIds = [];
-            const extras = additionalOutcomes[key]?.[topic.slug];
-            if (!extras?.length) throw new Error('Missing coverage profile: ' + topicId);
-            const core = coreSkillsFor(key, topic.slug).map((skill) => ({
-                ...skill,
-                slots: skill.items.map((item) => item.difficulty[0] + item.index + (item.applied ? '*' : '')),
-            }));
-            const outcomes = core.concat(extras.map(([id, label, slots]) => ({ id, label, slots: split(slots) })));
-            for (const { id, label, slots } of outcomes) {
-                const outcomeId = topicId + '/' + id;
+            const outcomes = topicSkillsFor(key, topic.slug);
+            if (!outcomes.some((skill) => skill.core)) throw new Error('Missing core profile: ' + topicId);
+            for (const { outcomeId, label, items, reserved, rechecks, required, prerequisites, core } of outcomes) {
                 if (catalog.outcomes.has(outcomeId)) throw new Error('Duplicate outcome: ' + outcomeId);
-                const questions = slots.concat(split(coreFollowups[outcomeId])).map((slot) => {
-                    const isBankItem = /^[emh]\d\*?$/.test(slot);
-                    let question;
-                    if (isBankItem) {
-                        const source = bank.get(key + '-' + topic.slug + '-' + difficultyFor[slot[0]] + '-' + slot[1]);
-                        if (!source || (source.coreSkillId && source.coreSkillId !== id)) throw new Error('Incorrect bank slot: ' + outcomeId + ' ' + slot);
-                        const skillApplied = slot.endsWith('*');
-                        question = { ...source, skillApplied, skillContext: skillApplied ? slot.slice(0, -1) : 'rule' };
-                    } else {
-                        if (!followupItems[slot] || usedReserved.has(slot)) throw new Error('Invalid reserved item: ' + slot);
-                        usedReserved.add(slot);
-                        const [prompt, code, ...choices] = followupItems[slot];
-                        const templateId = 'followup-' + slot;
-                        question = {
-                            id: templateId, templateId, slug: topic.slug, topic: topic.name, difficulty: 'hard',
-                            prompt, code, options: choices.map((choice, index) => ({ id: templateId + ':' + index, text: choice })),
-                            correctIds: [templateId + ':0'], skillContext: slot, skillApplied: true, reserved: true,
-                        };
-                    }
+                const authored = items.map(({ templateId }) => {
+                    const question = bank.get(templateId);
+                    if (question?.outcomeId !== outcomeId) throw new Error('Incorrect bank key: ' + templateId);
+                    return question;
+                });
+                const probes = reserved.concat(rechecks).map((slot) => {
+                    if (!Object.hasOwn(followupItems, slot) || usedReserved.has(slot)) throw new Error('Invalid reserved item: ' + slot);
+                    usedReserved.add(slot);
+                    const [prompt, code, ...choices] = followupItems[slot];
+                    const templateId = 'followup-' + slot;
+                    const question = {
+                        id: templateId, templateId, slug: topic.slug, topic: topic.name, difficulty: 'hard',
+                        prompt, code, options: choices.map((choice, index) => ({ id: templateId + ':' + index, text: choice })),
+                        correctIds: [templateId + ':0'], reserved: true, recheckOnly: rechecks.includes(slot),
+                    };
+                    return { ...question, ...diagnosticMetadata(question, { outcomeId, applied: true, context: contextFor(templateId, slot) }) };
+                });
+                const questions = authored.concat(probes).map((item) => {
+                    const question = { ...item, technology: key };
                     if (catalog.questions.has(question.templateId)) throw new Error('Duplicate outcome assignment: ' + question.templateId);
-                    question = { ...question, technology: key, outcomeId, skillContext: contextFor(question.templateId, question.skillContext) };
                     catalog.questions.set(question.templateId, question);
                     return question;
                 });
-                const required = !optionalOutcomes.has(outcomeId);
-                catalog.outcomes.set(outcomeId, { id: outcomeId, label, technology: key, topicId, required, questions });
+                catalog.outcomes.set(outcomeId, { id: outcomeId, label, technology: key, topicId, core, required, prerequisites, questions });
                 outcomeIds.push(outcomeId);
             }
             catalog.topics.set(topicId, { id: topicId, name: topic.name, outcomeIds });
@@ -64,12 +58,12 @@ export function createCoverageCatalog(technologies) {
             if (question) catalog.mixed.set(templateId, { ...info, question, topicId: key + '/' + question.slug });
         }
     }
-    for (const [id, required] of Object.entries(prerequisites)) {
-        if (!catalog.outcomes.has(id) || required.some((dependency) => !catalog.outcomes.has(dependency))) {
-            throw new Error('Unknown prerequisite: ' + id);
+    for (const outcome of catalog.outcomes.values()) {
+        if (outcome.prerequisites.some((dependency) => !catalog.outcomes.has(dependency))) {
+            throw new Error('Unknown prerequisite: ' + outcome.id);
         }
     }
-    for (const id of catalog.outcomes.keys()) checkPrerequisites(id, new Set());
+    for (const id of catalog.outcomes.keys()) checkPrerequisites(catalog.outcomes, id, new Set());
     for (const [templateId, info] of Object.entries(mixedChecks)) {
         if (!catalog.mixed.has(templateId) || catalog.questions.has(templateId) ||
             info.outcomes.some((id) => !catalog.outcomes.has(id)) ||
@@ -80,56 +74,52 @@ export function createCoverageCatalog(technologies) {
     return catalog;
 }
 
-function checkPrerequisites(id, path) {
+export async function instrumentRevisions(catalog) {
+    const digest = async (data) => {
+        const bytes = new TextEncoder().encode(JSON.stringify(data));
+        const hash = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+        return [...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    };
+    const banks = [...catalog.banks.entries()].sort(([a], [b]) => a.localeCompare(b));
+    const [bank, profiles] = await Promise.all([
+        digest(banks.map(([key, bank]) => [key, [...bank.values()].map((q) =>
+            [q.templateId, questionRevision(q), assessmentRevision(q), questionVariants(q)])])),
+        digest([
+            ALGORITHM_VERSION, SCORING_REVISION, QUESTION_PRIORITY, MAX_FOLLOWUPS, FOLLOWUP_VERSION,
+            banks.map(([key, bank]) => [key, limitsFor(new Set([...bank.values()].map((question) => question.slug)).size)]),
+            [...catalog.outcomes.values()].sort((a, b) => a.id.localeCompare(b.id)).map((skill) => [
+                skill.id, skill.core, skill.required, skill.prerequisites,
+                skill.questions.map((q) => [q.templateId, Boolean(q.recheckOnly), assessmentRevision(q), q.reserved ? questionRevision(q) : null]),
+            ]),
+            [...catalog.mixed.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) =>
+                [key, value.outcomes, value.applicationOutcome]),
+            PRACTICE_REVISION, practiceTasks,
+        ]),
+    ]);
+    return { bank, profiles };
+}
+
+function checkPrerequisites(outcomes, id, path) {
     if (path.has(id)) throw new Error('Cyclic prerequisite: ' + id);
     const nextPath = new Set(path).add(id);
-    for (const dependency of prerequisites[id] ?? []) checkPrerequisites(dependency, nextPath);
+    for (const dependency of outcomes.get(id).prerequisites) checkPrerequisites(outcomes, dependency, nextPath);
 }
 
-function questionVariant(source, saved) {
-    // V4 instantiates this template with a different font and scale factor.
-    if (source.templateId === 'css-units-hard-0') {
-        const { font, factor, root } = saved.parameters ?? {};
-        const fontIndex = [18, 20, 22, 24].indexOf(font);
-        if (fontIndex < 0 || ![2, 3].includes(factor) || root !== 16) return null;
-        const variantIndex = fontIndex * 2 + (factor - 2);
-        return instantiate(source, () => (variantIndex + 0.5) / 8);
-    }
-    return source;
-}
 
-function matchesQuestion(source, saved) {
-    return source.templateId === saved?.templateId && Array.isArray(saved.options) &&
-        Array.isArray(saved.correctIds) && sameQuestionContent(questionVariant(source, saved), saved);
-}
-
-function matchesArchivedQuestion(source, item) {
-    return source && source.templateId === item.templateId && Boolean(item.revision) &&
-        questionRevision(questionVariant(source, item)) === item.revision;
-}
-
-function evidence(question, { score, skipped }, origin, timestamp) {
-    return {
-        templateId: question.templateId, prompt: question.prompt, difficulty: question.difficulty,
-        skillContext: question.skillContext, skillApplied: question.skillApplied,
-        score, skipped, origin, timestamp,
-    };
+function matchesFollowup(source, saved, schema) {
+    if (saved?.id !== source.id || saved?.outcomeId !== source.outcomeId) return false;
+    if (schema === FOLLOWUP_VERSION) return matchesIssuedQuestion(source, saved);
+    return saved.templateId === source.templateId && saved.skillContext === source.skillContext &&
+        saved.skillApplied === source.skillApplied && saved.difficulty === source.difficulty &&
+        Array.isArray(saved.options) && Array.isArray(saved.correctIds) &&
+        sameQuestionContent(restoreQuestionVariant(source, saved.parameters), saved);
 }
 
 function validFollowup(record, source) {
-    return record?.schema === FOLLOWUP_VERSION && record.question?.id === source.id &&
-        matchesQuestion(source, record.question) && (
-            !record.response || (typeof record.response.skipped === 'boolean' && Array.isArray(record.response.selected) &&
-            Number.isFinite(record.response.answeredAt) && (
-                record.response.skipped ? record.response.selected.length === 0 :
-                    validSelection(record.question, record.response.selected)
-            ))
-        );
-}
-
-function validSelection(question, selected) {
-    return selected.length > 0 && selected.length <= question.correctIds.length &&
-        new Set(selected).size === selected.length && selected.every((id) => question.options.some((option) => option.id === id));
+    return (record?.schema === 1 || record?.schema === FOLLOWUP_VERSION) &&
+        matchesFollowup(source, record.question, record.schema) &&
+        (record.response === null || (Number.isFinite(record.response?.answeredAt) &&
+            validAnswerSelection(source, record.response.selected, record.response.skipped)));
 }
 
 export function issueFollowup(question, random = Math.random) {
@@ -137,25 +127,38 @@ export function issueFollowup(question, random = Math.random) {
 }
 
 export function finishFollowup(record, selected, skipped, answeredAt = Date.now()) {
-    if (!record || record.response || (!skipped && !validSelection(record.question, selected))) return null;
+    if (!record || record.response !== null || !validAnswerSelection(record.question, skipped ? [] : selected, skipped)) return null;
     return { ...record, response: { selected: skipped ? [] : [...selected], skipped, answeredAt } };
 }
 
-export function coverageRoute(catalog, attempts, readFollowup) {
+function evidence(question, { selected, skipped }, origin, timestamp, orderTime = timestamp) {
+    return {
+        templateId: question.templateId, prompt: question.prompt, difficulty: question.difficulty,
+        skillContext: question.skillContext, skillApplied: question.skillApplied, skillActivity: question.skillActivity,
+        ...observedResponse(question, selected, skipped), origin, timestamp, orderTime,
+    };
+}
+
+const isResponse = (source, answer) => typeof answer.skipped === 'boolean' &&
+    validAnswerSelection(source, answer.selected, answer.skipped);
+
+function primaryEvidence(catalog, attempts) {
     const main = new Map();
     const used = new Set();
-    const freshBank = new Set();
+    const knownExposure = new Set();
     const mixed = new Map();
     const classified = new Set();
 
-    function observe(source, answer, timestamp, topicId) {
+    function observe(source, form, answer, finish) {
+        if (!form || main.has(source.templateId) || !isResponse(source, answer)) return;
+        const row = evidence(form, answer, 'main', Date.parse(answer.timestamp) || finish, finish);
         const check = catalog.mixed.get(source.templateId);
-        if (!source.coreSkillId) classified.add(topicId + '/' + source.prompt);
+        if (!source.coreSkillId) classified.add(source.templateId);
         if (check) {
-            if (answer.skipped || answer.score < 1) mixed.set(source.templateId, { ...check, skipped: answer.skipped });
-            return;
+            if (row.skipped || row.score < 1) mixed.set(source.templateId, { ...check, skipped: row.skipped });
+        } else {
+            main.set(source.templateId, { ...row, order: main.size });
         }
-        main.set(source.templateId, { ...evidence(source, answer, 'main', timestamp), order: main.size });
     }
 
     for (const [key, attempt] of Object.entries(attempts)) {
@@ -163,67 +166,141 @@ export function coverageRoute(catalog, attempts, readFollowup) {
         for (const question of session?.queue ?? []) used.add(question.templateId);
         if (attempt.kind !== 'completed') continue;
         const report = attempt.result;
-        if (session?.version >= 4 && session.completedAt && (!report?.attemptId || report.attemptId === session.attemptId)) {
-            freshBank.add(key);
+        const sourceFor = (id) => catalog.questions.get(id) ?? catalog.mixed.get(id)?.question;
+        if (session?.version >= SKILL_REPORT_VERSION && session.completedAt && (!report?.attemptId || report.attemptId === session.attemptId)) {
+            knownExposure.add(key);
             const queue = new Map(session.queue.map((question) => [question.id, question]));
+            const responses = new Map();
+            const duplicates = new Set();
             for (const answer of session.answers) {
-                const source = catalog.questions.get(answer.templateId) ?? catalog.mixed.get(answer.templateId)?.question;
-                if (source && matchesQuestion(source, queue.get(answer.id))) {
-                    observe(source, answer, Date.parse(session.completedAt) || 0, key + '/' + source.slug);
+                if (responses.has(answer.id)) duplicates.add(answer.id);
+                responses.set(answer.id, answer);
+            }
+            const templateIds = session.queue.map(({ templateId }) => templateId);
+            if (new Set(templateIds).size !== templateIds.length) continue;
+            const finish = Date.parse(session.completedAt) || 0;
+            for (const [id, issued] of queue) {
+                const answer = responses.get(id);
+                if (!catalog.banks.get(key)?.has(issued.templateId)) continue;
+                const source = sourceFor(issued.templateId);
+                if (!answer || duplicates.has(id) || answer.templateId !== issued.templateId ||
+                    id !== session.attemptId + ':' + issued.templateId) continue;
+                if (matchesIssuedQuestion(source, issued, { legacyCore: session.version === SKILL_REPORT_VERSION })) {
+                    observe(source, restoreQuestionVariant(source, issued.parameters), answer, finish);
                 }
             }
-        } else if (report?.version >= 4) {
-            // A report alone cannot establish unrecorded questions the person has seen.
-            const timestamp = Date.parse(report.completedAt) || 0;
+        } else if (report?.version > SKILL_REPORT_VERSION && Array.isArray(report.issuedTemplateIds)) {
+            const issued = new Set(report.issuedTemplateIds);
+            for (const templateId of issued) used.add(templateId);
+            knownExposure.add(key);
+            const finish = Date.parse(report.completedAt) || 0;
+            const observations = new Map();
             for (const topic of report.topics) {
+                if (typeof topic?.slug !== 'string') continue;
+                const topicId = key + '/' + topic.slug;
+                const register = (item, binding) => {
+                    if (!issued.has(item?.templateId)) return;
+                    if (observations.has(item.templateId)) observations.set(item.templateId, null);
+                    else observations.set(item.templateId, { item, binding, topicId });
+                };
                 for (const skill of topic.skills ?? []) {
-                    for (const item of skill.evidence) {
-                        const source = catalog.questions.get(item.templateId);
-                        if (source?.outcomeId === key + '/' + topic.slug + '/' + skill.id && matchesArchivedQuestion(source, item)) {
-                            observe(source, item, timestamp, key + '/' + topic.slug);
-                        }
-                    }
+                    for (const item of skill.evidence ?? []) register(item, topicId + '/' + skill.id);
                 }
-                for (const item of topic.supplementalEvidence ?? []) {
-                    const check = catalog.mixed.get(item.templateId);
-                    if (check?.question.slug === topic.slug && check.question.templateId.startsWith(key + '-') && matchesArchivedQuestion(check.question, item)) {
-                        observe(check.question, item, timestamp, key + '/' + topic.slug);
-                    }
+                for (const item of topic.supplementalEvidence ?? []) register(item, null);
+            }
+            for (const observation of observations.values()) {
+                if (!observation) continue;
+                const { item, binding, topicId } = observation;
+                const source = sourceFor(item.templateId);
+                if (!source || !catalog.banks.get(key)?.has(item.templateId) || topicId !== key + '/' + source.slug ||
+                    (source.coreSkillId ? source.outcomeId !== binding : Boolean(binding))) continue;
+                const form = restoreQuestionVariant(source, item.parameters);
+                if (form && questionRevision(form) === item.revision && assessmentRevision(source) === item.assessmentRevision) {
+                    observe(source, form, item, finish);
                 }
             }
         }
     }
+    return { main, used, knownExposure, mixed, classified };
+}
 
+const recheckModes = new Set(['after-study', 'retention', 'conflict']);
+
+function recheckPlan(outcome, remaining, stored, baseline) {
+    const byId = new Map(outcome.questions.map((question) => [question.templateId, question]));
+    const available = new Map(remaining.map((question) => [question.templateId, question]));
+    const rounds = [];
+    let effective = null;
+    let active = null;
+    for (const round of Array.isArray(stored) ? stored : []) {
+        if (active || !recheckModes.has(round?.mode) || !Number.isFinite(round.startedAt) ||
+            !Array.isArray(round.items) || !round.items.length || round.items.length > MAX_FOLLOWUPS) break;
+        const rows = [];
+        let pending = null;
+        for (const record of round.items) {
+            const id = record?.question?.templateId;
+            const source = byId.get(id);
+            if (pending || !available.delete(id) || !source || !validFollowup(record, source)) continue;
+            if (record.response) rows.push(evidence(restoreQuestionVariant(source, record.question.parameters), record.response,
+                'recheck', record.response.answeredAt));
+            else pending = record.question;
+        }
+        const assessment = skillAssessment(rows);
+        const candidates = assessment.status === 'confirmed' || assessment.status === 'gap' || round.items.length >= MAX_FOLLOWUPS
+            ? [] : preferredQuestions([...available.values()], rows);
+        const next = pending ?? candidates[0] ?? null;
+        const entry = { mode: round.mode, startedAt: round.startedAt, evidence: rows, assessment };
+        if (round.completedAt || !next) {
+            rounds.push({ ...entry, completedAt: round.completedAt ?? rows.at(-1)?.timestamp ?? round.startedAt });
+            const wasConfirmed = (effective?.assessment ?? baseline).status === 'confirmed';
+            if (rows.some((item) => !item.skipped) &&
+                (!wasConfirmed || assessment.status === 'confirmed' || assessment.latestNegativeAt !== null)) effective = entry;
+        } else {
+            active = { ...entry, pending: Boolean(pending), next };
+        }
+    }
+    const fresh = [...available.values()];
+    const attainable = skillAssessment(fresh.map((question) => ({ ...question, score: 1 }))).status === 'confirmed';
+    return { rounds, effective, active, first: !active && attainable ? preferredQuestions(fresh, [])[0] ?? null : null };
+}
+
+export function coverageRoute(catalog, attempts, readFollowup, readRechecks = () => []) {
+    const { main, used, knownExposure, mixed, classified } = primaryEvidence(catalog, attempts);
     const outcomes = new Map();
     for (const outcome of catalog.outcomes.values()) {
-        const evidenceRows = [];
+        const baseline = [];
+        const reserve = [];
         let issued = 0;
         let pending = null;
-        const remaining = [];
         for (const question of outcome.questions) {
             const primary = main.get(question.templateId);
-            if (primary) evidenceRows.push(primary);
+            if (primary) baseline.push(primary);
             const record = readFollowup(question.templateId);
             if (validFollowup(record, question)) {
                 issued++;
                 if (!primary && record.response) {
-                    const { selected, skipped, answeredAt } = record.response;
-                    const score = skipped ? null : scoreAnswer(question, selected);
-                    evidenceRows.push(evidence(question, { score, skipped }, 'followup', answeredAt));
+                    const form = restoreQuestionVariant(question, record.question.parameters);
+                    baseline.push(evidence(form, record.response, 'followup', record.response.answeredAt));
                 }
                 if (!record.response) pending ??= record.question;
-            } else if (question.reserved || (freshBank.has(outcome.technology) && !used.has(question.templateId))) {
-                remaining.push(question);
+            } else if (!record && (question.reserved || (knownExposure.has(outcome.technology) && !used.has(question.templateId)))) {
+                reserve.push(question);
             }
         }
-        evidenceRows.sort((a, b) => a.timestamp - b.timestamp || (a.order ?? 0) - (b.order ?? 0));
-        const status = skillStatus(evidenceRows);
-        const lastError = evidenceRows.findLastIndex((item) => !item.skipped && item.score < 0.5);
-        const seen = new Set(evidenceRows.slice(lastError + 1).filter((item) => item.score === 1).map((item) => item.skillContext));
-        const distinct = remaining.filter((item) => !seen.has(item.skillContext));
-        const nextQuestion = distinct.find((question) => question.difficulty !== 'easy') ?? distinct[0];
-        const available = status === 'confirmed' || status === 'gap' || issued >= MAX_FOLLOWUPS ? null : nextQuestion ?? null;
-        outcomes.set(outcome.id, { ...outcome, status, evidence: evidenceRows, next: pending ?? available, pending: Boolean(pending), issued });
+        baseline.sort((a, b) => a.orderTime - b.orderTime || (a.order ?? 0) - (b.order ?? 0));
+        const baselineAssessment = skillAssessment(baseline);
+        const recheck = recheckPlan(outcome, reserve, readRechecks(outcome.id), baselineAssessment);
+        const assessment = recheck.effective?.assessment ?? baselineAssessment;
+        const candidates = preferredQuestions(reserve.filter((item) => !item.recheckOnly), baseline);
+        const next = baselineAssessment.status === 'confirmed' || baselineAssessment.status === 'gap' || issued >= MAX_FOLLOWUPS
+            ? null : candidates[0] ?? null;
+        outcomes.set(outcome.id, {
+            ...outcome, status: assessment.status, assessment, baseline, baselineAssessment,
+            primaryStatus: skillAssessment(baseline.filter((item) => item.origin === 'main')).status,
+            evidence: recheck.effective?.evidence ?? baseline,
+            next: recheck.active || recheck.rounds.length ? null : pending ?? next,
+            pending: Boolean(pending && !recheck.active && !recheck.rounds.length), issued, recheck,
+        });
     }
 
     const contextual = new Set();
@@ -232,9 +309,19 @@ export function coverageRoute(catalog, attempts, readFollowup) {
         contextual.add(check.applicationOutcome);
         if (mixed.has(id) && check.outcomes.every((skillId) => outcomes.get(skillId).status === 'confirmed')) continue;
         const current = outcomes.get(check.applicationOutcome);
-        outcomes.set(current.id, { ...current, next: null, pending: false });
+        outcomes.set(current.id, { ...current, next: null, pending: false, recheck: { ...current.recheck, first: null, active: null } });
     }
 
+    function unresolved(skill, seen) {
+        if (!skill || skill.status === 'confirmed' || seen.has(skill.id)) return [];
+        seen.add(skill.id);
+        const dependencies = (skill.prerequisites ?? []).map((id) => outcomes.get(id)).filter((item) => item?.status !== 'confirmed');
+        return dependencies.length ? dependencies.flatMap((dependency) => unresolved(dependency, seen)) : [skill];
+    }
+    const frontier = (ids) => {
+        const seen = new Set();
+        return ids.flatMap((id) => unresolved(outcomes.get(id), seen));
+    };
     const topics = new Map();
     for (const topic of catalog.topics.values()) {
         const skills = topic.outcomeIds.filter((id) => !contextual.has(id)).map((id) => outcomes.get(id));
@@ -242,13 +329,14 @@ export function coverageRoute(catalog, attempts, readFollowup) {
         const confirmedCount = required.filter((skill) => skill.status === 'confirmed').length;
         const study = required.some((skill) => skill.status === 'gap');
         const status = study ? 'study' : confirmedCount === required.length ? 'practice' : 'check';
-        const blockedBy = Object.fromEntries(skills.map((skill) => [skill.id, (
-            skill.status === 'confirmed' ? [] : (prerequisites[skill.id] ?? []).map((id) => outcomes.get(id)).filter((dependency) => dependency.status !== 'confirmed')
-        )]));
+        const blockedBy = Object.fromEntries(skills.map((skill) => [skill.id,
+            skill.status === 'confirmed' ? [] : frontier(skill.prerequisites ?? []),
+        ]));
         const checks = [...mixed.values()].filter((check) => check.topicId === topic.id);
         topics.set(topic.id, { ...topic, skills, requiredCount: required.length, confirmedCount, status, blockedBy,
             checks: checks.map((check) => ({
                 ...check, outcomes: check.outcomes.map((id) => outcomes.get(id)),
+                targets: frontier(check.outcomes),
                 integration: outcomes.get(check.applicationOutcome),
             })),
         });

@@ -101,6 +101,13 @@ export const coreFollowups = {
     'react/state/state-snapshot': 'state-queue state-event state-sequence',
 };
 
+export const recheckItems = {
+    'css/box-model/border-box': 'border-fit-container border-padding-invariant',
+    'javascript/js-arrays/filter': 'filter-predicate filter-empty',
+    'javascript/js-arrays/shallow-copy': 'copy-shared-field copy-replace-element',
+    'react/use-effect/effect-dependencies': 'effect-read-props effect-rerender-only',
+};
+
 export const optionalOutcomes = new Set([
     'css/box-model/auto-margins', 'javascript/js-arrays/numeric-sort', 'react/use-effect/interval-application',
 ]);

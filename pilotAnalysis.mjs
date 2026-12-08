@@ -33,8 +33,10 @@ function stats(rows, field) {
         enrolled[decision]++;
         if (result === 'pass' || result === 'fail') matrix[decision][result]++;
     }
+    const decided = enrolled.skip + enrolled.study;
     return {
         enrolled, matrix,
+        coverage: { decided, total: rows.length, proportion: rows.length ? decided / rows.length : null },
         falseSkip: rate(matrix.skip.fail, matrix.skip.pass + matrix.skip.fail, enrolled.skip),
         unnecessaryStudy: rate(matrix.study.pass, matrix.study.pass + matrix.study.fail, enrolled.study),
     };
@@ -52,13 +54,18 @@ function skillStats(rows, keys, field) {
 export function analyzePilot(predictions, reviews) {
     const unique = new Map();
     const participants = new Set();
+    const instrumentIds = new Set();
     for (const prediction of predictions) {
         if (!validPrediction(prediction)) throw new Error('Invalid prediction or incompatible instrument revision');
+        const audit = prediction.audit;
+        instrumentIds.add(audit ? JSON.stringify([audit.algorithmVersion, audit.primaryVersion, audit.bank, audit.profiles]) : 'legacy');
+        if (instrumentIds.size > 1) throw new Error('Incompatible diagnostic editions. Analyze each edition separately.');
         const previous = unique.get(prediction.id);
         if (previous && previous.participantId === prediction.participantId && previous.topicId === prediction.topicId &&
             previous.theory === prediction.theory && previous.decision === prediction.decision &&
             JSON.stringify(previous.theoryTargets) === JSON.stringify(prediction.theoryTargets) &&
-            JSON.stringify(previous.studyTargets) === JSON.stringify(prediction.studyTargets)) continue;
+            JSON.stringify(previous.studyTargets) === JSON.stringify(prediction.studyTargets) &&
+            JSON.stringify(previous.audit) === JSON.stringify(prediction.audit)) continue;
         if (previous || participants.has(prediction.participantId)) throw new Error('Conflicting assignment for participant ' + prediction.participantId);
         unique.set(prediction.id, prediction);
         participants.add(prediction.participantId);
@@ -106,8 +113,11 @@ export function analyzePilot(predictions, reviews) {
                 }
             }
         }
+        const observed = (key) => rows.map(({ prediction }) => prediction.audit?.[key]).filter(Number.isFinite);
+        const mean = (values) => ({ count: values.length, mean: values.length ? values.reduce((a, b) => a + b, 0) / values.length : null });
         topics[topicId] = {
             participants: rows.length, benchmark: counts,
+            diagnosticWorkload: { questions: mean(observed('answerCount')), durationMs: mean(observed('durationMs')) },
             reviewerPairAgreement: { agreed, compared },
             theoryOnly: stats(rows, 'theory'), withPractice: stats(rows, 'decision'),
             unnecessaryStudyBySkill: {

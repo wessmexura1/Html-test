@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DiagnosticSession } from '../diagnosticSession.mjs';
 import { ALGORITHM_VERSION } from '../soupEngine.mjs';
-import { skillStatus } from '../skillEvidence.mjs';
+import { observedResponse, preferredQuestions, skillAssessment, skillStatus } from '../skillEvidence.mjs';
+import { coreSkillsFor } from '../skillProfiles.mjs';
 import html from '../questionData.mjs';
 import css from '../cssQuestionData.mjs';
 import git from '../gitQuestionData.mjs';
@@ -84,18 +85,19 @@ test('v4 uses an easier question on the same skill after a weak Medium', () => {
     }
 });
 
-test('reordering selected IDs preserves the response but removing or replacing an option revises it', () => {
+test('submitted options are fixed and can be revisited in read-only mode', () => {
     const technology = { key: 'css', data: only(css, 'box-model') };
     const session = new DiagnosticSession(technology, { random: () => 0 });
     const first = session.current;
     const [left, right] = first.correctIds;
     session.submit([left, right]);
     session.state.questionIndex = 0;
-    assert.deepEqual(session.submit([right, left]), { revised: false });
+    assert.equal(session.submit([right, left]), true);
     session.state.questionIndex = 0;
-    assert.deepEqual(session.submit([right]), { revised: true });
-    session.state.questionIndex = 0;
-    assert.deepEqual(session.submit([wrong(first)]), { revised: true });
+    assert.equal(session.submit([right]), false);
+    assert.equal(session.submit([wrong(first)]), false);
+    assert.equal(session.submit([], true), false);
+    assert.deepEqual(session.state.answers[0].selected, [left, right]);
 });
 
 test('all modules finish inside their budgets and never recommend skipping on zero correct answers', () => {
@@ -112,7 +114,7 @@ test('all modules finish inside their budgets and never recommend skipping on ze
             }
             assert.ok(session.state.completedAt);
             const result = session.result();
-            assert.equal(result.totalSkills, data.length * 2);
+            assert.equal(result.totalSkills, data.reduce((n, topic) => n + coreSkillsFor(key, topic.slug).length, 0));
             assert.equal(new Set(session.state.queue.map((q) => q.templateId)).size, count);
             assert.ok(session.state.extraTopics.length <= session.limits.extraTopics);
             for (const topic of result.topics) {
@@ -127,7 +129,7 @@ test('all modules finish inside their budgets and never recommend skipping on ze
     }
 });
 
-test('revisions retain independently issued evidence and the same budget across reload', () => {
+test('back navigation preserves the queued follow-ups and responses across reload', () => {
     const technology = { key: 'css', data: only(css, 'box-model') };
     const session = new DiagnosticSession(technology, { random: () => 0 });
     const first = session.current;
@@ -137,12 +139,58 @@ test('revisions retain independently issued evidence and the same budget across 
     const issued = session.state.queue.map((q) => q.id);
     const saved = JSON.parse(JSON.stringify(session.state));
     const resumed = new DiagnosticSession(technology, { saved });
-    assert.deepEqual(resumed.state, saved);
+    assert.deepEqual(JSON.parse(JSON.stringify(resumed.state)), saved);
     resumed.state.questionIndex = 0;
-    assert.equal(resumed.submit([wrong(first)]).revised, true);
+    assert.equal(resumed.submit([wrong(first)]), false);
     assert.deepEqual(resumed.state.queue.map((q) => q.id), issued);
     assert.equal(resumed.state.answers.find((item) => item.id === second.id).score, 1);
-    assert.equal(resumed.state.revisions[0].answers[0].score, 1);
+    assert.deepEqual(resumed.state.revisions, []);
+});
+
+test('recent independent misses can establish a gap after a historical success', () => {
+    const earlier = answer(1, 'rule');
+    const misses = [answer(0, 'rule'), answer(0, 'case-a', true), answer(0, 'case-b', true)];
+    assert.equal(skillStatus([earlier, ...misses.slice(0, 2)]), 'review');
+    assert.equal(skillStatus([earlier, ...misses, answer(0, 'case-b', true)]), 'gap');
+    assert.equal(skillAssessment([earlier, ...misses], 4).status, 'review');
+    assert.equal(skillStatus([earlier, ...misses, answer(1, 'new-a', true), answer(1, 'new-b', true)]), 'confirmed');
+});
+
+test('a mixed strict response can score zero without counting as a complete miss', () => {
+    const q = { difficulty: 'hard', options: 'abcdef'.split('').map((id) => ({ id })), correctIds: ['a', 'b'] };
+    const mixed = observedResponse(q, ['a', 'c'], false);
+    assert.equal(mixed.score, 0);
+    assert.equal(mixed.evidenceType, 'mixed');
+    assert.equal(skillStatus([answer(0, 'rule'), { ...mixed, skillContext: 'case-b' }]), 'review');
+    const corroborated = [answer(1, 'rule'), answer(1, 'case-a', true)];
+    assert.equal(skillStatus([...corroborated, answer(0.5, 'case-b')]), 'confirmed');
+    assert.equal(skillStatus([...corroborated, { ...mixed, skillContext: 'case-b' }]), 'review');
+});
+
+test('question selection favors an unexplored context over a repeated error context', () => {
+    const existing = { skillContext: 'arithmetic', difficulty: 'hard', skillApplied: true };
+    const next = { ...existing, skillContext: 'checking-a-configuration' };
+    assert.deepEqual(preferredQuestions([existing, next], [answer(0, 'arithmetic', true)]), [next]);
+    assert.deepEqual(preferredQuestions([existing], [answer(0, 'arithmetic', true)]), [existing]);
+});
+
+test('a seeded session replays its choices and continues identically after reload', () => {
+    const technology = { key: 'css', data: css };
+    const uninterrupted = new DiagnosticSession(technology, { seed: 416 });
+    const second = new DiagnosticSession(technology, { seed: 416 });
+    const appearance = (q) => [q.templateId, q.options, q.code, q.parameters];
+    for (let index = 0; index < 20; index++) {
+        assert.deepEqual(appearance(uninterrupted.current), appearance(second.current));
+        uninterrupted.submit(uninterrupted.current.correctIds);
+        second.submit(second.current.correctIds);
+    }
+    const resumed = new DiagnosticSession(technology, { saved: JSON.parse(JSON.stringify(second.state)) });
+    while (uninterrupted.current) {
+        assert.deepEqual(appearance(uninterrupted.current), appearance(resumed.current));
+        uninterrupted.submit(uninterrupted.current.correctIds);
+        resumed.submit(resumed.current.correctIds);
+    }
+    assert.equal(resumed.current, null);
 });
 
 test('active v2/v3 attempts rescore unchanged questions and do not credit changed items to v4 skills', () => {

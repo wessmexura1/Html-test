@@ -1,4 +1,5 @@
 import { PRACTICE_REVISION, practiceTasks } from './practiceTasks.mjs';
+import { ALGORITHM_VERSION } from './soupEngine.mjs';
 
 export const MAX_SOLUTION_LENGTH = 16000;
 const decisions = new Set(['skip', 'study', 'defer']);
@@ -75,6 +76,13 @@ export function practiceDecision(topic, record, attemptId) {
     const review = validReview(record?.review, submission) && submission ? record.review : null;
     const failed = review ? Object.entries(review.ratings).filter(([, value]) => value.state === 'fail')
         .map(([key, value]) => ({ id: topic.id + '/' + task.outcomes[key], note: value.note })) : [];
+    const practical = Object.fromEntries(Object.entries(review?.ratings ?? {}).map(([key, value]) =>
+        [topic.id + '/' + task.outcomes[key], value]));
+    const disagreements = topic.skills.filter((skill) => {
+        const state = practical[skill.id]?.state;
+        return (state === 'pass' && ['gap', 'review'].includes(skill.status)) ||
+            (state === 'fail' && skill.status === 'confirmed');
+    }).map((skill) => skill.id);
     const theory = topic.status === 'practice' ? 'skip' : topic.status === 'study' ? 'study' : 'defer';
     const gaps = new Set(topic.skills.filter((skill) => skill.required && skill.status === 'gap').map((skill) => skill.id));
     const theoryTargets = Object.entries(task?.outcomes ?? {}).filter(([, id]) => gaps.has(topic.id + '/' + id)).map(([key]) => key);
@@ -86,7 +94,7 @@ export function practiceDecision(topic, record, attemptId) {
     let decision = 'defer';
     if (gaps.size) decision = 'study';
     else if (theory === 'skip' && review && Object.values(review.ratings).every(({ state }) => state === 'pass')) decision = 'skip';
-    return { task, submission, review, failed, theory, decision, theoryTargets, studyTargets };
+    return { task, submission, review, failed, practical, disagreements, theory, decision, theoryTargets, studyTargets };
 }
 
 function validTargets(targets, decision, criteria) {
@@ -98,15 +106,26 @@ export function validPrediction(row) {
     if (row?.type !== 'soup-prediction' || row.revision !== PRACTICE_REVISION || !isUuid(row.id) || !isUuid(row.participantId) ||
         !isTopic(row.topicId) || !decisions.has(row.theory) || !decisions.has(row.decision) ||
         (row.decision === 'skip' && row.theory !== 'skip')) return false;
+    if (row.audit !== undefined && !validPilotAudit(row.audit)) return false;
     const criteria = Object.keys(practiceTasks[row.topicId].outcomes);
     return validTargets(row.theoryTargets, row.theory, criteria) && validTargets(row.studyTargets, row.decision, criteria);
 }
 
-export function freezePrediction(topicId, { theory, decision, theoryTargets, studyTargets }, ids = {}) {
+function validPilotAudit(audit) {
+    if (!audit || typeof audit.recordedAt !== 'string' || !Number.isFinite(Date.parse(audit.recordedAt)) ||
+        !Number.isInteger(audit.algorithmVersion) || audit.algorithmVersion < 5 ||
+        !Number.isInteger(audit.primaryVersion) || audit.primaryVersion < 2 || audit.primaryVersion > audit.algorithmVersion ||
+        !['bank', 'profiles'].every((key) => typeof audit[key] === 'string' && /^[a-f\d]{64}$/.test(audit[key]))) return false;
+    return ['answerCount', 'durationMs', 'seed'].every((key) =>
+        audit[key] === null || (Number.isSafeInteger(audit[key]) && audit[key] >= 0));
+}
+
+export function freezePrediction(topicId, { theory, decision, theoryTargets, studyTargets }, ids = {}, edition = null) {
     const row = {
         type: 'soup-prediction', revision: PRACTICE_REVISION, topicId, theory, decision,
         theoryTargets: [...theoryTargets], studyTargets: [...studyTargets],
         id: ids.id ?? globalThis.crypto.randomUUID(), participantId: ids.participantId ?? globalThis.crypto.randomUUID(),
+        ...(edition && { audit: { ...edition, algorithmVersion: ALGORITHM_VERSION, recordedAt: new Date().toISOString() } }),
     };
     return validPrediction(row) ? row : null;
 }

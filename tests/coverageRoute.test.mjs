@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DiagnosticSession } from '../diagnosticSession.mjs';
-import { createCoverageCatalog, coverageRoute, finishFollowup, issueFollowup, MAX_FOLLOWUPS } from '../coverageRoute.mjs';
+import { createCoverageCatalog, coverageRoute, finishFollowup, instrumentRevisions, issueFollowup, MAX_FOLLOWUPS } from '../coverageRoute.mjs';
 import { skillStatus } from '../skillEvidence.mjs';
 import { followupItems, followupRationales } from '../followupItems.mjs';
 import html from '../questionData.mjs';
@@ -20,7 +20,9 @@ function complete(technology, { pick = 0.65, decisions = {}, slug } = {}) {
     while (diagnostic.current) {
         const question = diagnostic.current;
         const decision = decisions[question.templateId];
-        diagnostic.submit(decision === 'wrong' ? wrong(question) : question.correctIds, decision === 'skip');
+        const selected = decision === 'wrong' ? wrong(question)
+            : decision === 'misconception' ? Object.keys(question.misconceptionIds) : question.correctIds;
+        assert.ok(diagnostic.submit(selected, decision === 'skip'));
     }
     return { kind: 'completed', session: diagnostic.state, result: diagnostic.result() };
 }
@@ -213,7 +215,7 @@ test('three skipped attempts leave a skill unresolved even if further questions 
     assert.equal(map().outcomes.get(state).next, null);
 });
 
-test('an archived v4 report preserves core evidence and does not reissue old main items without a session', () => {
+test('an archived v5 report with response snapshots preserves core evidence', () => {
     const { result } = complete('javascript', { slug: 'js-arrays' });
     const { map } = check({ javascript: { kind: 'completed', result, session: null } });
     assert.equal(map().outcomes.get('javascript/js-arrays/filter').status, 'confirmed');
@@ -225,7 +227,7 @@ test('a report-only archive cannot credit a changed key or an unverifiable editi
     const attempt = complete('html', { slug: 'forms' });
     const id = 'html/forms/field-label';
     const question = attempt.session.queue.find((item) => item.coreSkillId === 'field-label');
-    question.correctIds = wrong(question);
+    question.correctIds = [question.correctIds[0], ...wrong(question)];
     const { key, data } = technologies.html;
     const report = new DiagnosticSession({ key, data }, { saved: attempt.session }).result();
     const archive = (result) => check({ html: { kind: 'completed', result, session: null } }).map().outcomes.get(id);
@@ -246,11 +248,11 @@ test('a failed Git context remains available through a distinct question after a
     const repeat = catalog.questions.get('followup-git-select-path');
     const other = outcome.questions.find((item) => item.difficulty === 'medium' && item.skillContext !== original.skillContext);
     assert.equal(repeat.skillContext, original.skillContext);
-    attempt.session.queue = [original, other];
-    attempt.session.answers = [
-        { id: original.id, templateId: original.templateId, score: 0, skipped: false },
-        { id: other.id, templateId: other.templateId, score: 1, skipped: false },
-    ];
+    attempt.session.queue = [original, other].map((item) => ({ ...item, id: attempt.session.attemptId + ':' + item.templateId }));
+    attempt.session.answers = attempt.session.queue.map((item, index) => ({
+        id: item.id, questionId: item.id, templateId: item.templateId,
+        selected: index ? item.correctIds : wrong(item), score: index, skipped: false,
+    }));
     const focused = { ...catalog, outcomes: new Map(catalog.outcomes).set(id, { ...outcome, questions: [original, other, repeat] }) };
     const attempts = { git: attempt };
     assert.equal(coverageRoute(focused, attempts, () => null).outcomes.get(id).next.templateId, repeat.templateId);
@@ -264,6 +266,7 @@ test('reviewed equivalent Git and React variants give one context of evidence', 
         ['git-git-commands-hard-0', 'followup-git-select-path'],
         ['git-git-commands-hard-2', 'followup-git-readd'],
         ['react-use-effect-hard-1', 'followup-effect-dep-primitive'],
+        ['react-state-hard-1', 'followup-state-queue'],
     ]) {
         const items = pair.map((id) => ({ ...catalog.questions.get(id), score: 1, skipped: false }));
         assert.equal(items[0].skillContext, items[1].skillContext);
@@ -285,4 +288,111 @@ test('substantively edited HTML items preserve old reports and offer fresh evide
     respond(id);
     assert.equal(map().outcomes.get(id).status, 'confirmed');
     assert.equal(JSON.stringify(attempt.result), originalReport);
+});
+
+test('current coverage recomputes assessment from unique submitted choices and rejects reclassified snapshots', () => {
+    const id = 'html/forms/field-label';
+    const attempt = complete('html', { slug: 'forms' });
+    assert.equal(check({ html: attempt }).map().outcomes.get(id).status, 'confirmed');
+    const submitted = attempt.session.answers.find((row) => row.coreSkillId === 'field-label');
+    const question = attempt.session.queue.find((row) => row.id === submitted.id);
+    submitted.score = 0;
+    assert.equal(check({ html: attempt }).map().outcomes.get(id).status, 'confirmed');
+    attempt.session.answers.push({ ...submitted });
+    assert.equal(check({ html: attempt }).map().outcomes.get(id).status, 'provisional');
+    attempt.session.answers.pop();
+    question.skillContext = 'archived-context';
+    assert.equal(check({ html: attempt }).map().outcomes.get(id).status, 'provisional');
+    const report = structuredClone(attempt.result);
+    const saved = report.topics[0].skills.find((skill) => skill.id === 'field-label').evidence;
+    saved[0].assessmentRevision = 'incompatible-semantics';
+    const archived = { kind: 'completed', result: report, session: null };
+    assert.equal(check({ html: archived }).map().outcomes.get(id).status, 'provisional');
+});
+
+test('v4 archives keep their result separately when the raw choices are unavailable', () => {
+    const attempt = complete('html', { slug: 'forms' });
+    attempt.session.version = 4;
+    const { key, data } = technologies.html;
+    const report = new DiagnosticSession({ key, data }, { saved: attempt.session }).result();
+    assert.equal(report.version, 4);
+    const savedTopic = report.topics.find((topic) => topic.slug === 'forms');
+    assert.equal(savedTopic.skills[0].status, 'confirmed');
+    const archived = { kind: 'completed', result: report, session: null };
+    assert.equal(check({ html: archived }).map().outcomes.get('html/forms/field-label').status, 'unseen');
+    assert.equal(savedTopic.skills[0].status, 'confirmed');
+});
+
+test('new skill checks preserve the baseline and use a fresh round for recovery', () => {
+    const id = 'javascript/js-arrays/shallow-copy';
+    const attempt = complete('javascript', { slug: 'js-arrays', decisions: {
+        'javascript-js-arrays-medium-2': 'misconception', 'javascript-js-arrays-hard-4': 'misconception',
+    } });
+    const report = JSON.stringify(attempt.result);
+    const map = (rounds) => coverageRoute(catalog, { javascript: attempt }, () => null, (key) => key === id ? rounds : []);
+    const before = map([]).outcomes.get(id);
+    assert.equal(before.status, 'gap');
+    assert.deepEqual(before.assessment.misconceptions, [{ id: 'spread-deep-copy', contexts: 2 }]);
+    assert.ok(before.recheck.first.recheckOnly);
+    const initial = issueFollowup(before.recheck.first, () => 0);
+    const now = Date.now() + 60_000;
+    const rounds = [{ mode: 'after-study', startedAt: now, items: [initial] }];
+    const pending = map(JSON.parse(JSON.stringify(rounds))).outcomes.get(id);
+    assert.equal(pending.status, 'gap');
+    assert.equal(pending.recheck.active.next.templateId, initial.question.templateId);
+    rounds[0].items[0] = finishFollowup(initial, initial.question.correctIds, false, now + 1);
+    const second = map(rounds).outcomes.get(id).recheck.active.next;
+    assert.notEqual(second.skillContext, initial.question.skillContext);
+    rounds[0].items.push(finishFollowup(issueFollowup(second), second.correctIds, false, now + 2));
+    const recovered = map(rounds).outcomes.get(id);
+    assert.equal(recovered.status, 'confirmed');
+    assert.equal(recovered.baselineAssessment.status, 'gap');
+    assert.equal(recovered.recheck.rounds.length, 1);
+    assert.equal(recovered.assessment.misconceptions.length, 0);
+    assert.equal(recovered.recheck.first, null);
+    assert.equal(JSON.stringify(attempt.result), report);
+});
+
+test('an entirely skipped retention check retains the previous evidence and consumes the shown tasks', () => {
+    const id = 'javascript/js-arrays/filter';
+    const attempt = complete('javascript', { slug: 'js-arrays' });
+    const map = (rounds) => coverageRoute(catalog, { javascript: attempt }, () => null, (key) => key === id ? rounds : []);
+    const before = map([]).outcomes.get(id);
+    assert.equal(before.status, 'confirmed');
+    const startedAt = Date.now();
+    const first = finishFollowup(issueFollowup(before.recheck.first), [], true, startedAt + 1);
+    const rounds = [{ mode: 'retention', startedAt, items: [first] }];
+    const second = map(rounds).outcomes.get(id).recheck.active.next;
+    rounds[0].items.push(finishFollowup(issueFollowup(second), [], true, startedAt + 2));
+    const after = map(rounds).outcomes.get(id);
+    assert.equal(after.status, 'confirmed');
+    assert.equal(after.recheck.active, null);
+    assert.equal(after.recheck.first, null);
+    assert.equal(after.recheck.rounds[0].assessment.status, 'unseen');
+    rounds[0].items[0] = finishFollowup(issueFollowup(before.recheck.first), before.recheck.first.correctIds, false, startedAt + 1);
+    const incomplete = map(rounds).outcomes.get(id);
+    assert.equal(incomplete.recheck.rounds[0].assessment.status, 'provisional');
+    assert.equal(incomplete.status, 'confirmed');
+});
+
+test('a shared prerequisite is checked once even along multiple paths', () => {
+    const custom = structuredClone(catalog);
+    const terminal = 'html/forms/field-label';
+    const target = 'css/box-model/outer-margin';
+    for (const id of custom.outcomes.get(target).prerequisites) custom.outcomes.get(id).prerequisites = [terminal];
+    const route = coverageRoute(custom, {}, () => null);
+    assert.deepEqual(route.topics.get('css/box-model').blockedBy[target].map(({ id }) => id), [terminal]);
+    assert.equal(route.outcomes.get(terminal).status, 'unseen');
+});
+
+test('instrument fingerprints change when question content or prerequisite definitions change', async () => {
+    const current = await instrumentRevisions(catalog);
+    assert.deepEqual(await instrumentRevisions(catalog), current);
+    const changed = structuredClone(catalog);
+    const source = changed.banks.get('css').get('css-box-model-medium-1');
+    source.prompt += ' Нова редакція.';
+    const formRevision = await instrumentRevisions(changed);
+    assert.notEqual(formRevision.bank, current.bank);
+    changed.outcomes.get('css/box-model/border-box').prerequisites = ['css/box-model/content-box'];
+    assert.notEqual((await instrumentRevisions(changed)).profiles, current.profiles);
 });
