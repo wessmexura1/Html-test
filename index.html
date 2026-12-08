@@ -3,22 +3,30 @@
     <head>
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <meta name="description" content="СОУП — адаптивна діагностика знань з HTML, CSS і Git" />
-        <title>СОУП / Діагностика HTML, CSS і Git</title>
-        <link
-            href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap"
-            rel="stylesheet"
-        />
+        <meta name="theme-color" content="#f6f8f5" />
+        <meta name="description" content="СОУП — адаптивна діагностика знань з HTML, CSS, JavaScript, React і Git" />
+        <title>СОУП / Діагностика знань</title>
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <meta property="og:type" content="website" />
+        <meta property="og:locale" content="uk_UA" />
+        <meta property="og:title" content="СОУП / Діагностика знань із frontend" />
+        <meta property="og:description" content="HTML, CSS, JavaScript, React і Git. Обери технологію та перевір знання за темами." />
+        <meta property="og:image" content="/social-preview.png" />
+        <link rel="preload" href="/fonts/e-Ukraine-Regular.woff" as="font" type="font/woff" crossorigin />
         <link rel="stylesheet" href="/styles.css" />
         <link rel="stylesheet" href="/terminal.css" />
         <link rel="stylesheet" href="/ui-fix.css" />
+        <link rel="stylesheet" href="/design.css" />
     </head>
     <body>
-        <div class="grain"></div>
+        <a class="skip-link" href="#app">Перейти до вмісту</a>
         <header class="topbar">
-            <a class="brand" href="#"><span class="brand-mark">S</span><span>SOUP</span></a>
+            <a class="brand" href="/"><span class="brand-mark">S</span><span>SOUP</span></a>
+            <span class="header-caption">Діагностика / Frontend</span>
+            <button class="header-back" id="header-back" data-action="nav-back" type="button" hidden>Назад</button>
         </header>
-        <main id="app"></main>
+        <main id="app" tabindex="-1"></main>
+        <noscript><p class="session-notice">Для діагностики потрібен JavaScript. Увімкни його в налаштуваннях браузера.</p></noscript>
         <script type="module" src="/app.js"></script>
     </body>
 </html>

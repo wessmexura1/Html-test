@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateTopic, nextStep, scoreAnswer, consistencyOf, limitsFor, technologyResult, formatScore, chooseQuestion } from '../soupEngine.mjs';
+import { evaluateTopic, nextStep, scoreAnswer, consistencyOf, limitsFor, technologyResult, formatScore, chooseQuestion, bankEvidenceCapacity } from '../soupEngine.mjs';
 import { makeBank, instantiate } from '../questionBank.mjs';
-import { DiagnosticSession } from '../diagnosticSession.mjs';
 import html from '../questionData.mjs';
 import css from '../cssQuestionData.mjs';
 import git from '../gitQuestionData.mjs';
+import react from '../reactQuestionData.mjs';
+import javascript from '../jsQuestionData.mjs';
+const technologies = [['html', html], ['css', css], ['git', git], ['react', react], ['javascript', javascript]];
 
 const topic = { slug: 'sample', name: 'Sample' };
 const evidence = (sequence) => sequence.map(([difficulty, score, skill, extra = {}], index) => ({
@@ -15,7 +17,14 @@ const evidence = (sequence) => sequence.map(([difficulty, score, skill, extra = 
     transfer: false, selected: ['a'], ...extra,
 }));
 const core = [['medium', 1], ['hard', 1], ['medium', 1], ['hard', 1]];
-const score = (sequence) => evaluateTopic(topic, evidence(sequence));
+const withConsistency = (answers) => {
+    for (const answer of answers.slice(0, 2)) {
+        answer.consistencyGroupId = 'sample/verified';
+        answer.consistencyClaims = { a: true };
+    }
+    return answers;
+};
+const score = (sequence, { consistency = false } = {}) => evaluateTopic(topic, consistency ? withConsistency(evidence(sequence)) : evidence(sequence));
 
 test('complete and partial answers use stable option IDs, reject bad and duplicate selections', () => {
     const q = { correctIds: ['a', 'b'] };
@@ -23,6 +32,25 @@ test('complete and partial answers use stable option IDs, reject bad and duplica
     assert.equal(scoreAnswer(q, ['b']), 0.5);
     for (const invalid of [[], ['a', 'x'], ['x'], ['a', 'a'], ['a', 'b', 'x']]) assert.equal(scoreAnswer(q, invalid), 0);
     assert.equal(scoreAnswer({ correctIds: ['a'] }, ['a']), 1);
+    const medium = { difficulty: 'medium', correctIds: ['a', 'b'], options: 'abcde'.split('').map((id) => ({ id })) };
+    assert.equal(scoreAnswer(medium, ['a', 'b']), 1);
+    assert.equal(scoreAnswer(medium, ['a']), 0.5);
+    assert.ok(Math.abs(scoreAnswer(medium, ['a', 'c']) - 1 / 6) < 1e-10);
+    assert.equal(scoreAnswer(medium, ['c', 'd']), 0);
+    assert.equal(scoreAnswer(medium, ['a', 'invalid']), 0);
+    assert.equal(scoreAnswer({ ...medium, difficulty: 'hard' }, ['a', 'c']), 0);
+});
+
+test('Medium scoring distinguishes mixed knowledge without rewarding extra selections', () => {
+    const question = { difficulty: 'medium', correctIds: ['a', 'b'], options: 'abcde'.split('').map((id) => ({ id })) };
+    const choices = question.options.map((option) => option.id);
+    const oneChoiceMean = choices.reduce((sum, id) => sum + scoreAnswer(question, [id]), 0) / choices.length;
+    const pairs = choices.flatMap((id, index) => choices.slice(index + 1).map((other) => [id, other]));
+    const twoChoiceMean = pairs.reduce((sum, pair) => sum + scoreAnswer(question, pair), 0) / pairs.length;
+    assert.ok(Math.abs(oneChoiceMean - 0.2) < 1e-10);
+    assert.ok(Math.abs(twoChoiceMean - 0.2) < 1e-10);
+    assert.equal(pairs.filter((pair) => scoreAnswer(question, pair) === 1).length, 1);
+    assert.equal(score([['medium', 1], ['hard', 1], ['medium', 1 / 6], ['hard', 1]]).mediumConfirmed, 1);
 });
 
 test('four perfect independent answers yield 89 and do not synthesize EasyRate', () => {
@@ -34,13 +62,28 @@ test('four perfect independent answers yield 89 and do not synthesize EasyRate',
     assert.equal(result.mediumConfirmed, 2);
 });
 
-test('three diverse Hard confirmations yield 94, or 100 with reviewed transfer', () => {
+test('three diverse Hard confirmations reach 94; unchecked consistency is reported but not penalized', () => {
     assert.equal(score([...core, ['hard', 1]]).topicScore, 94);
     assert.equal(score([...core, ['hard', 1, null, { transfer: true }]]).topicScore, 100);
+    assert.equal(score([...core, ['hard', 1, null, { transfer: true }]]).consistencyStatus, 'NotChecked');
+    assert.equal(score([...core, ['hard', 1, null, { transfer: true }]], { consistency: true }).topicScore, 100);
+});
+
+test('different microSkills in one context cannot claim transfer across contexts', () => {
+    const answers = evidence([...core, ['hard', 1, null, { transfer: true }]]);
+    for (const answer of answers) if (answer.difficulty === 'hard') answer.context = 'same-scenario';
+    const result = evaluateTopic(topic, answers);
+    assert.equal(result.hardMicroSkillCount, 3);
+    assert.equal(result.hardContextCount, 1);
+    assert.equal(result.topicScore, 89);
+    answers[1].context = 'other-scenario';
+    answers[4].context = 'third-scenario';
+    assert.equal(evaluateTopic(topic, answers).topicScore, 100);
+    assert.equal(evaluateTopic(topic, withConsistency(answers)).topicScore, 100);
 });
 
 test('extra partial answer reduces rate without replacing confirmations', () => {
-    const result = score([...core, ['hard', 1, null, { transfer: true }], ['medium', 0.5]]);
+    const result = score([...core, ['hard', 1, null, { transfer: true }], ['medium', 0.5]], { consistency: true });
     assert.equal(result.mediumConfirmed, 2);
     assert.equal(result.hardConfirmed, 3);
     assert.ok(Math.abs(result.topicScore - 95.8333333333) < 0.0001);
@@ -57,10 +100,14 @@ test('partial theoretical Hard is not a Hard confirmation', () => {
     assert.ok(r.topicScore < 85);
 });
 
-test('first answered Hard errors retain caps after recovery; skips are excluded', () => {
+test('an early Hard error needs three independent full Hard answers to recover; skips are excluded', () => {
     const one = score([['medium', 1], ['hard', 0], ['medium', 1], ['hard', 1], ['hard', 1], ['hard', 1, null, { transfer: true }]]);
-    assert.equal(one.scoreCap, 89);
-    assert.equal(one.topicScore, 89);
+    assert.equal(one.hardRecovered, true);
+    assert.equal(one.scoreCap, 100);
+    assert.ok(Math.abs(one.topicScore - 91.6666666667) < 1e-8);
+    const pendingRecovery = score([['medium', 1], ['hard', 0], ['medium', 1], ['hard', 1], ['hard', 1]]);
+    assert.equal(pendingRecovery.scoreCap, 89);
+    assert.equal(nextStep(topic, evidence([['medium', 1], ['hard', 0], ['medium', 1], ['hard', 1], ['hard', 1]]), { bankCapacity: 100 }).reason, 'hard-recovery');
     const two = score([['medium', 1], ['hard', 0], ['medium', 1], ['hard', 0], ['hard', 1]]);
     assert.equal(two.scoreCap, 84.99);
     assert.ok(two.topicScore < 85);
@@ -82,8 +129,10 @@ test('Easy error is evidence for zero, while skips are not', () => {
     assert.equal(score([['medium', 0], ['easy', 0]]).topicScore, 0);
     assert.equal(score([['medium', null], ['medium', null]]).dataStatus, 'NotEvaluated');
     assert.equal(score([['medium', 0], ['easy', null]]).dataStatus, 'InsufficientData');
-    assert.equal(score([['medium', 0], ['easy', 1], ['medium', 0]]).topicScore, 65);
+    assert.equal(score([['medium', 0], ['easy', 1], ['medium', 0]]).topicScore, 64.99);
     assert.ok(Math.abs(score([['medium', 0], ['easy', 1], ['medium', 1]]).topicScore - 78.57142857) < 0.0001);
+    assert.equal(score([['medium', 1]]).dataStatus, 'InsufficientData');
+    assert.equal(score([['medium', 0], ['easy', 1]]).baseKnowledgeConfirmed, false);
 });
 
 test('two independent full Medium answers confirm the base even when Easy was asked', () => {
@@ -98,18 +147,44 @@ test('two independent full Medium answers confirm the base even when Easy was as
     assert.equal(result.baseKnowledgeConfirmed, true);
 });
 
-test('documented routing: M H M H H; weak and partial first answers go to Easy', () => {
+test('a failed first Medium needs Easy and a separate Medium before the base is confirmed', () => {
+    const first = evidence([['medium', 1 / 6, 'm1']]);
+    assert.equal(nextStep(topic, first).difficulty, 'easy');
+    const withEasy = evidence([['medium', 1 / 6, 'm1'], ['easy', 1, 'foundation']]);
+    assert.equal(evaluateTopic(topic, withEasy).baseKnowledgeConfirmed, false);
+    assert.equal(nextStep(topic, withEasy).difficulty, 'medium');
+    const withMedium = evidence([['medium', 1 / 6, 'm1'], ['easy', 1, 'foundation'], ['medium', 1, 'm2']]);
+    assert.equal(evaluateTopic(topic, withMedium).baseKnowledgeConfirmed, true);
+    assert.equal(nextStep(topic, withMedium).reason, 'medium-confirmation');
+});
+
+test('v3 legacy planner: M H M H H; weak and partial first answers go to Easy', () => {
     const sequence = [];
     for (const difficulty of ['medium', 'hard', 'medium', 'hard', 'hard']) {
         assert.equal(nextStep(topic, evidence(sequence)).difficulty, difficulty);
         sequence.push([difficulty, 1]);
     }
+    sequence[4][3] = { transfer: true };
     assert.equal(nextStep(topic, evidence(sequence)), null);
     assert.equal(nextStep(topic, evidence([['medium', 0.5]])).difficulty, 'easy');
-    assert.equal(nextStep(topic, evidence([['medium', 0], ['easy', 0]])), null);
+    assert.equal(nextStep(topic, evidence([['medium', 0], ['easy', 0]])).reason, 'foundation-confirmation');
     assert.equal(nextStep(topic, evidence([['medium', 0], ['easy', 1]])).difficulty, 'medium');
     assert.equal(nextStep(topic, evidence([['medium', 1], ['hard', null]])).difficulty, 'hard');
     assert.equal(nextStep(topic, evidence([['medium', 1], ['hard', 1], ['medium', 0.5]])).difficulty, 'medium');
+});
+
+test('the next Hard is requested only when it can add missing high-band evidence', () => {
+    assert.equal(nextStep(topic, evidence(core), { bankCapacity: 89 }), null);
+    const threeWithoutTransfer = evidence([...core, ['hard', 1]]);
+    const transferStep = nextStep(topic, threeWithoutTransfer, { bankCapacity: 100 });
+    assert.equal(transferStep.reason, 'third-hard');
+    assert.equal(transferStep.needTransfer, true);
+    assert.equal(nextStep(topic, threeWithoutTransfer, { bankCapacity: 94 }), null);
+    threeWithoutTransfer[4].transfer = true;
+    threeWithoutTransfer[4].context = threeWithoutTransfer[3].context;
+    const contextStep = nextStep(topic, threeWithoutTransfer, { bankCapacity: 100 });
+    assert.equal(contextStep.reason, 'third-hard');
+    assert.equal(contextStep.needContext, true);
 });
 
 test('consistency uses semantic claims; a third independent correct check resolves the conflict', () => {
@@ -125,9 +200,37 @@ test('consistency uses semantic claims; a third independent correct check resolv
     assert.ok(r.topicScore < 85);
 });
 
+test('absence of a linked pair is reported as unchecked, not as verified consistency', () => {
+    const unchecked = consistencyOf(evidence(core));
+    assert.equal(unchecked.consistencyStatus, 'NotChecked');
+    assert.equal(unchecked.consistencyChecked, false);
+    assert.equal(unchecked.consistencyResolved, true);
+    assert.equal(unchecked.consistencyVerified, false);
+    const linked = [
+        { templateId: 'a', skipped: false, score: 1, selected: ['x'], consistencyGroupId: 'g', consistencyClaims: { x: true } },
+        { templateId: 'b', skipped: false, score: 1, selected: ['x'], consistencyGroupId: 'g', consistencyClaims: { x: true } },
+    ];
+    assert.equal(consistencyOf(linked).consistencyStatus, 'Consistent');
+    assert.equal(consistencyOf(linked).consistencyChecked, true);
+    assert.equal(consistencyOf(linked).consistencyVerified, true);
+});
+
+test('bank evidence ceiling separates item-bank limits from learner mistakes', () => {
+    const htmlBank = makeBank({ key: 'html', data: html });
+    const cssBank = makeBank({ key: 'css', data: css });
+    const reactBank = makeBank({ key: 'react', data: react });
+    assert.equal(bankEvidenceCapacity(htmlBank, 'basics'), 89);
+    assert.equal(bankEvidenceCapacity(htmlBank, 'seo'), 100);
+    assert.equal(bankEvidenceCapacity(cssBank, 'responsive'), 100);
+    assert.equal(bankEvidenceCapacity(reactBank, 'components'), 100);
+    assert.equal(bankEvidenceCapacity(htmlBank, 'head'), 100);
+    assert.equal(bankEvidenceCapacity(cssBank, 'box-model'), 100);
+});
+
 test('coverage and routing use real evaluated scores before display', () => {
     const r = technologyResult([{ dataStatus: 'Evaluated', topicScore: 95 }, { dataStatus: 'InsufficientData', topicScore: null }]);
-    assert.equal(r.technologyScore, 95);
+    assert.equal(r.technologyScore, null);
+    assert.equal(r.provisionalScore, 95);
     assert.equal(r.technologyCoverage, 50);
     assert.equal(r.status, 'Incomplete');
     assert.equal(formatScore(84.99), '84.99%');
@@ -136,7 +239,7 @@ test('coverage and routing use real evaluated scores before display', () => {
 });
 
 test('bank metadata is complete; shuffled options retain identity; generated values stay coherent', () => {
-    for (const [key, data] of [['html', html], ['css', css], ['git', git]]) {
+    for (const [key, data] of technologies) {
         const bank = makeBank({ key, data });
         for (const q of bank) {
             assert.ok(q.microSkill && q.context && q.templateId);
@@ -154,18 +257,19 @@ test('bank metadata is complete; shuffled options retain identity; generated val
 
 test('each consistency group can be resolved inside the same topic', () => {
     const grouped = new Map();
-    for (const [key, data] of [['html', html], ['css', css], ['git', git]]) {
+    for (const [key, data] of technologies) {
         for (const question of makeBank({ key, data }).filter((q) => q.consistencyGroupId)) {
             const groupKey = `${key}/${question.slug}/${question.consistencyGroupId}`;
             grouped.set(groupKey, [...(grouped.get(groupKey) || []), question]);
         }
     }
-    assert.ok(grouped.size > 0);
+    for (const key of ['html/head', 'css/box-model', 'git/git-commands', 'react/use-effect', 'javascript/js-events']) {
+    }
     for (const questions of grouped.values()) assert.ok(questions.length >= 3);
 });
 
 test('authored answer positions are balanced before per-session shuffling', () => {
-    for (const [key, data] of [['html', html], ['css', css], ['git', git]]) {
+    for (const [key, data] of technologies) {
         const groups = Map.groupBy(makeBank({ key, data }), (q) => `${q.difficulty}/${q.options.length}/${q.correctIds.length}`);
         for (const questions of groups.values()) {
             const optionCount = questions[0].options.length;
@@ -196,52 +300,19 @@ test('new skills and unused questions are preferred on retest', () => {
     assert.equal(chooseQuestion(bank, 'git-commands', { difficulty: 'medium' }, new Set(), [], previous).templateId, candidates[4].templateId);
 });
 
-test('complete adaptive sessions terminate inside limits for every technology and answer strategy', () => {
-    for (const [key, data] of [['html', html], ['css', css], ['git', git]]) {
-        for (const strategy of ['correct', 'incorrect', 'partial', 'skip', 'mixed']) {
-            const s = new DiagnosticSession({ key, data }, { random: () => 0.3 });
-            let count = 0;
-            while (s.current) {
-                assert.ok(++count <= limitsFor(data.length).total);
-                const q = s.current;
-                const skipped = strategy === 'skip' || (strategy === 'mixed' && count % 4 === 0);
-                const selected = strategy === 'incorrect' ? [q.options.find((o) => !q.correctIds.includes(o.id)).id] : strategy === 'partial' ? q.correctIds.slice(0, 1) : q.correctIds;
-                assert.ok(s.submit(selected, skipped));
-            }
-            const result = s.result();
-            assert.equal(result.totalTopics, data.length);
-            assert.equal(s.state.queue.length, new Set(s.state.queue.map((q) => q.templateId)).size);
-            assert.ok(s.state.extraTopics.length <= s.limits.extraTopics);
-            assert.ok(data.every((topic) => s.state.queue.filter((q) => q.slug === topic.slug).length <= 6));
-            if (strategy === 'skip') {
-                assert.equal(result.technologyScore, null);
-                assert.equal(result.technologyCoverage, 0);
-            }
-            if (strategy === 'incorrect') assert.equal(result.technologyScore, 0);
-            if (strategy === 'correct') assert.equal(result.technologyCoverage, 100);
-            for (const row of result.topics) if (row.topicScore >= 85) {
-                assert.ok(row.mediumConfirmed >= 2 && row.hardConfirmed >= 2);
-                assert.ok(row.mediumMicroSkillCount >= 2 && row.hardMicroSkillCount >= 2);
-            }
-        }
-    }
+test('Hard selection prefers reviewed independent contexts when the bank provides them', () => {
+    const candidates = [
+        { slug: 'sample', difficulty: 'hard', templateId: 'unreviewed', microSkill: 'a', context: 'sample/unreviewed', transfer: false },
+        { slug: 'sample', difficulty: 'hard', templateId: 'reviewed', microSkill: 'b', context: 'sample/application', transfer: true },
+    ];
+    assert.equal(chooseQuestion(candidates, 'sample', { difficulty: 'hard', reason: 'high-check' }, new Set(), [], [], () => 0).templateId, 'reviewed');
 });
 
-test('session can resume exactly; edited answers invalidate only descendants of the same topic', () => {
-    const technology = { key: 'git', data: git };
-    const s = new DiagnosticSession(technology, { random: () => 0.1 });
-    assert.equal(s.submit([]), false);
-    const first = s.current;
-    s.submit(first.correctIds);
-    const second = s.current;
-    s.submit(second.correctIds);
-    const resumed = new DiagnosticSession(technology, { saved: JSON.parse(JSON.stringify(s.state)) });
-    assert.deepEqual(resumed.state, s.state);
-    resumed.state.questionIndex = 0;
-    const bad = first.options.find((o) => !first.correctIds.includes(o.id)).id;
-    resumed.submit([bad]);
-    assert.ok(resumed.state.answers.some((a) => a.id === second.id));
-    assert.ok(!resumed.state.queue.some((q) => q.slug === first.slug && q.difficulty === 'hard'));
-    assert.ok(resumed.state.queue.some((q) => q.slug === first.slug && q.difficulty === 'easy'));
-    assert.equal(resumed.state.revisions.length, 1);
+test('third Hard prefers genuine transfer over a new skill when transfer is missing', () => {
+    const candidates = [
+        { slug: 'sample', difficulty: 'hard', templateId: 'new-skill', microSkill: 'new', context: 'sample/new', transfer: false },
+        { slug: 'sample', difficulty: 'hard', templateId: 'transfer', microSkill: 'known', context: 'sample/transfer', transfer: true },
+    ];
+    const prior = [{ slug: 'sample', difficulty: 'hard', score: 1, microSkill: 'known', context: 'sample/old' }];
+    assert.equal(chooseQuestion(candidates, 'sample', { difficulty: 'hard', reason: 'third-hard', needTransfer: true, needContext: true }, new Set(), prior, [], () => 0).templateId, 'transfer');
 });

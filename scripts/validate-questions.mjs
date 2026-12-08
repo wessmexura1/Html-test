@@ -1,12 +1,17 @@
 import htmlData from "../questionData.mjs";
 import cssData from "../cssQuestionData.mjs";
 import gitData from "../gitQuestionData.mjs";
+import reactData from "../reactQuestionData.mjs";
+import jsData from "../jsQuestionData.mjs";
 import { makeBank } from "../questionBank.mjs";
+import { coreSkillsFor } from "../skillProfiles.mjs";
 
 const technologies = [
     { name: "HTML", data: htmlData, expectedTopics: 9, expectedQuestions: 135 },
     { name: "CSS", data: cssData, expectedTopics: 14, expectedQuestions: 210 },
     { name: "Git", data: gitData, expectedTopics: 9, expectedQuestions: 135 },
+    { name: "React", data: reactData, expectedTopics: 17, expectedQuestions: 255 },
+    { name: "JavaScript", data: jsData, expectedTopics: 17, expectedQuestions: 255 },
 ];
 
 const issues = [];
@@ -15,6 +20,8 @@ const theoreticalHardTopics = {
     HTML: new Set(["basics", "text"]),
     CSS: new Set(["css-basics"]),
     Git: new Set(["git-basics", "github-workflow", "gitignore"]),
+    React: new Set(["react-basics"]),
+    JavaScript: new Set(["js-basics", "js-types"]),
 };
 
 const fail = (row, message) =>
@@ -54,6 +61,9 @@ for (const technology of technologies) {
 
     for (const row of rows) {
         const [prompt, options, correct, code = ""] = row.question;
+        if (row.technology === 'JavaScript' && !row.question[4]?.explanation?.trim()) {
+            fail(row, 'відсутнє авторське пояснення');
+        }
         const expected =
             row.difficulty === "easy"
                 ? [4, 1]
@@ -87,6 +97,13 @@ for (const technology of technologies) {
         if (options.some((option) => !String(option).trim())) {
             fail(row, "варіант відповіді порожній");
         }
+        if (row.technology === 'HTML') {
+            const bareAttribute = /((?:атрибут(?:а|ів|ом|у|і)?|значення(?:м)?|текст)\s+)(alt|id|class|for|name|src|href|type|rel|scope|lang|title|content|charset|width|height|loading|action|method|required|pattern|placeholder|aria-[\w-]+)(?!\s*=)/iu;
+            for (const value of [prompt, ...options]) {
+                const prose = value.split(/<[^>]*>/g).join(' ');
+                if (bareAttribute.test(prose)) fail(row, 'назву HTML-атрибута в тексті потрібно взяти в одинарні лапки');
+            }
+        }
         if (code && !code.includes("\n")) {
             fail(row, "Hard-код потрібно форматувати у кілька рядків");
         }
@@ -109,7 +126,7 @@ for (const technology of technologies) {
             }
         }
 
-        if (row.technology === "CSS" || row.technology === "Git") {
+        if (row.technology !== "HTML") {
             const promptKey = `${row.technology}:${prompt.trim().toLowerCase()}:${code.trim()}`;
             if (normalizedPrompts.has(promptKey)) {
                 fail(row, `питання дублює ${normalizedPrompts.get(promptKey)}`);
@@ -121,11 +138,38 @@ for (const technology of technologies) {
 
     const bank = makeBank({ key: technology.name.toLowerCase(), data: technology.data });
     for (const topic of technology.data) {
+        const prompts = new Set();
+        for (const question of bank.filter((item) => item.slug === topic.slug)) {
+            const identity = `${question.difficulty}/${question.prompt}`;
+            if (prompts.has(identity)) issues.push(`${technology.name}/${topic.slug}: дубль ключа SQL ${identity}`);
+            prompts.add(identity);
+        }
+        const skills = coreSkillsFor(technology.name.toLowerCase(), topic.slug);
+        const mapped = new Set();
+        if (skills.length !== 2 || new Set(skills.map((skill) => skill.id)).size !== 2) {
+            issues.push(`${technology.name}/${topic.slug}: потрібні дві різні базові навички`);
+        }
+        for (const { id, items } of skills) {
+            if (!items.some((item) => item.difficulty === 'medium') || !items.some((item) => item.applied) ||
+                new Set(items.map((item) => item.context)).size < 2) {
+                issues.push(`${technology.name}/${topic.slug}/${id}: потрібні Medium і два різні контексти, один із застосуванням`);
+            }
+            for (const { difficulty, index } of items) {
+                const slot = `${difficulty}/${index}`;
+                if (!topic[difficulty]?.[index] || mapped.has(slot)) issues.push(`${technology.name}/${topic.slug}/${id}: некоректне призначення ${slot}`);
+                mapped.add(slot);
+            }
+        }
         for (const difficulty of ["medium", "hard"]) {
             const questions = bank.filter((question) => question.slug === topic.slug && question.difficulty === difficulty);
             if (new Set(questions.map((question) => question.microSkill)).size !== questions.length) {
                 issues.push(`${technology.name}/${topic.slug}/${difficulty}: MicroSkill мають бути незалежними`);
             }
+        }
+        const hard = bank.filter((question) => question.slug === topic.slug && question.difficulty === 'hard');
+        if (hard.some((question) => question.transfer)) {
+            const reviewedContexts = new Set(hard.map((question) => question.context).filter((context) => !context.endsWith('/unreviewed')));
+            if (reviewedContexts.size < 3) issues.push(`${technology.name}/${topic.slug}: transfer потребує щонайменше 3 перевірених контекстів Hard`);
         }
     }
 }
@@ -146,5 +190,9 @@ if (issues.length) {
     console.error(issues.join("\n"));
     process.exitCode = 1;
 } else {
-    console.log("Перевірено 480 питань: 135 HTML, 210 CSS і 135 Git. Структурних порушень не знайдено.");
+    const total = technologies.reduce((sum, technology) => sum + technology.data.reduce((n, topic) => n + topic.easy.length + topic.medium.length + topic.hard.length, 0), 0);
+    console.log(`Перевірено ${total} питань. Структурних порушень не знайдено.`);
+    const authored = technologies.reduce((sum, technology) => sum + technology.data.reduce((count, topic) =>
+        count + ['easy', 'medium', 'hard'].reduce((n, difficulty) => n + topic[difficulty].filter((question) => question[4]?.explanation?.trim()).length, 0), 0), 0);
+    if (authored < total) console.warn(`Авторські пояснення: ${authored}/${total}; для решти SQL використовує шаблон, який потребує змістового редагування.`);
 }

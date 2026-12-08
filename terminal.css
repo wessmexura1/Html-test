@@ -1,54 +1,66 @@
-.code {
-    position: relative;
-    margin-top: 24px;
-    padding: 42px 20px 20px;
-    border: 1px solid #303030;
-    background: #171717;
-    color: #dedede;
-    box-shadow:
-        inset 0 1px #3b3b3b,
-        0 12px 24px rgba(0, 0, 0, 0.12);
-    user-select: none;
-    -webkit-user-select: none;
+@font-face {
+    font-family: "JetBrains Mono";
+    src: url("/fonts/JetBrainsMono-Variable.ttf") format("truetype");
+    font-style: normal;
+    font-weight: 100 800;
+    font-display: swap;
 }
-.code:before {
-    content: "●  ●  ●";
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 0;
-    padding: 11px 16px;
-    border-bottom: 1px solid #303030;
-    color: #777;
-    font:
-        11px Consolas,
-        monospace;
+.code-panel {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    border: 1px solid #3a424d;
+    border-radius: 7px;
+    background: var(--code-bg);
+    color: #cad6e7;
+    box-shadow: 0 6px 24px rgba(47, 62, 70, 0.06);
+}
+.code-toolbar {
+    display: flex;
+    align-items: center;
+    height: 48px;
+    padding: 8px 20px;
+    border-bottom: 1px solid #3a424d;
+    color: #b8c9e1;
+    font-size: 12px;
+    font-weight: 700;
     letter-spacing: 0.04em;
 }
-.code code {
-    font:
-        13px/1.7 Consolas,
-        "Courier New",
-        monospace;
-    color: #e8e8e8;
+.code {
+    position: absolute;
+    inset: 48px 0 0;
+    margin: 0;
+    padding: 20px 18px 24px 0;
+    overflow: auto;
+    color: #cad6e7;
+    font: 14px/1.65 "JetBrains Mono", Consolas, monospace;
+    tab-size: 4;
     user-select: none;
     -webkit-user-select: none;
+    scrollbar-color: #596779 var(--code-bg);
 }
+.code code { display: block; min-width: max-content; font: inherit; }
+.code-line { display: flex; min-height: 1.65em; }
+.code-line-number {
+    flex: 0 0 48px;
+    padding-right: 14px;
+    border-right: 1px solid #3a424d;
+    color: #8293a8;
+    text-align: right;
+    user-select: none;
+}
+.code-line-text { padding-left: 18px; white-space: pre; }
+.code-token-comment { color: #91a898; }
+.code-token-string { color: #9cd368; }
+.code-token-tag { color: #ff6b77; }
+.code-token-attribute, .code-token-selector { color: #f5a15d; }
+.code-token-keyword { color: #d38cff; }
+.code-token-number { color: #7dc5ed; }
+.code-token-punctuation { color: #d1dcec; }
 @media (max-width: 520px) {
-    .code {
-        max-width: 100%;
-        margin: 18px 0;
-        padding: 40px 14px 15px;
-        font-size: 12px;
-        -webkit-overflow-scrolling: touch;
-    }
-    .code:before {
-        padding: 10px 13px;
-        font-size: 10px;
-    }
-    .code code {
-        font-size: 12px;
-        line-height: 1.6;
-        white-space: pre;
-    }
+    .code-toolbar { padding-inline: 14px; }
+    .code { padding: 16px 10px 20px 0; font-size: 13px; }
+    .code-line-number { flex-basis: 38px; padding-right: 8px; }
+    .code-line-text { padding-left: 12px; }
 }

@@ -1,12 +1,32 @@
-export const ALGORITHM_VERSION = 2;
+export const ALGORITHM_VERSION = 4;
 export const TEST_TIMES = { html: '20–30', css: '30–45', javascript: '45–60', react: '45–60', git: '20–30' };
 export const limitsFor = (topicCount) => ({ perTopic: 5, extraTopics: Math.ceil(topicCount * 0.2), total: topicCount * 5 + Math.ceil(topicCount * 0.2) });
+export const MIN_ANSWERED_PER_TOPIC = 2;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const unique = (items) => [...new Set(items.filter(Boolean))];
 
+// What the authored bank can demonstrate even if the learner answers perfectly.
+// This is a limit of the evidence available, not a penalty for the learner.
+export function bankEvidenceCapacity(bank, slug) {
+    const questions = bank.filter((question) => question.slug === slug);
+    const mediumSkills = unique(questions.filter((question) => question.difficulty === 'medium').map((question) => question.microSkill));
+    const hard = questions.filter((question) => question.difficulty === 'hard');
+    const hardSkills = unique(hard.map((question) => question.microSkill));
+    const contexts = unique(hard.map((question) => question.context).filter((context) => context && !context.endsWith('/unreviewed')));
+    if (mediumSkills.length < 2 || hardSkills.length < 2) return 84.99;
+    if (hard.length < 3 || contexts.length < 3) return 89;
+    return hard.some((question) => question.transfer) ? 100 : 94;
+}
+
 export function scoreAnswer(question, selected) {
     if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length) return 0;
-    if (selected.length > question.correctIds.length || selected.some((id) => !question.correctIds.includes(id))) return 0;
+    if (selected.length > question.correctIds.length || (question.options && selected.some((id) => !question.options.some((option) => option.id === id)))) return 0;
+    if (question.difficulty === 'medium' && question.correctIds.length === 2) {
+        if (!Array.isArray(question.options)) return 0;
+        const correct = selected.filter((id) => question.correctIds.includes(id)).length;
+        return Math.max(0, correct / 2 - (selected.length - correct) / 3);
+    }
+    if (selected.some((id) => !question.correctIds.includes(id))) return 0;
     return selected.length === question.correctIds.length ? 1 : 0.5;
 }
 
@@ -24,7 +44,10 @@ export function consistencyOf(answers) {
     }
     const unresolved = [];
     let hadConflict = false;
+    let checkedGroups = 0;
     for (const [id, records] of groups) {
+        if (new Set(records.map((record) => record.id)).size < 2) continue;
+        checkedGroups++;
         let conflictAt = -1;
         const seen = new Set();
         records.forEach((r, index) => {
@@ -37,7 +60,16 @@ export function consistencyOf(answers) {
         const verified = new Set(records.filter((r) => r.score === 1 && r.values.length === 1 && r.values[0] === 'true').map((r) => r.id));
         if (!(records.length - 1 > conflictAt && last.score === 1 && last.values.length === 1 && last.values[0] === 'true' && verified.size >= 2)) unresolved.push(id);
     }
-    return { consistency: !hadConflict, consistencyResolved: unresolved.length === 0, unresolvedGroups: unresolved };
+    const consistencyStatus = unresolved.length ? 'Unresolved' : hadConflict ? 'ResolvedAfterConflict' : checkedGroups ? 'Consistent' : 'NotChecked';
+    return {
+        consistency: !hadConflict,
+        consistencyResolved: unresolved.length === 0,
+        consistencyChecked: checkedGroups > 0,
+        consistencyVerified: checkedGroups > 0 && unresolved.length === 0,
+        consistencyStatus,
+        consistencyGroupsChecked: checkedGroups,
+        unresolvedGroups: unresolved,
+    };
 }
 
 export function evaluateTopic(topic, history, { pending = false, blockedBySkip = false } = {}) {
@@ -46,26 +78,40 @@ export function evaluateTopic(topic, history, { pending = false, blockedBySkip =
     const level = (difficulty) => answered.filter((a) => a.difficulty === difficulty);
     const rate = (items) => items.length ? items.reduce((sum, a) => sum + a.score, 0) / items.length * 100 : null;
     const easy = level('easy'), medium = level('medium'), hard = level('hard');
+    const easyFull = easy.filter((a) => a.score === 1);
     const mediumFull = medium.filter((a) => a.score === 1), hardFull = hard.filter((a) => a.score === 1);
     const mediumSkills = unique(mediumFull.map((a) => a.microSkill));
     const hardSkills = unique(hardFull.map((a) => a.microSkill));
-    const hardContexts = unique(hardFull.map((a) => a.context));
+    const hardContexts = unique(hardFull.map((a) => a.context).filter((context) => context && !context.endsWith('/unreviewed')));
     const easyRate = rate(easy), mediumRate = rate(medium), hardRate = rate(hard);
     const highEvidenceRate = rate([...medium, ...hard]);
-    const baseKnowledgeConfirmed = (easyRate !== null && easyRate >= 70) || (mediumFull.length >= 2 && mediumSkills.length >= 2);
+    // One Easy answer alone is never sufficient. Easy items currently share a
+    // foundation microSkill, so corroboration must come from a distinct Medium.
+    const easyMediumConfirmed = easyFull.some((e) => mediumFull.some((m) => m.microSkill !== e.microSkill));
+    const baseKnowledgeConfirmed = easyMediumConfirmed || (mediumFull.length >= 2 && mediumSkills.length >= 2);
     const consistency = consistencyOf(answered);
     const firstHardErrors = hard.slice(0, 2).filter((a) => a.score === 0).length;
-    let scoreCap = firstHardErrors >= 2 ? 84.99 : firstHardErrors === 1 ? 89 : 100;
+    const firstErrorIndex = hard.findIndex((answer, index) => index < 2 && answer.score === 0);
+    // The present bank has no same-microSkill Hard pairs in different contexts.
+    // A single early error can instead be outweighed by three independent full
+    // Hard confirmations, including at least two AFTER the error.
+    const laterFull = firstErrorIndex < 0 ? [] : hard.slice(firstErrorIndex + 1).filter((answer) => answer.score === 1);
+    const hardRecovered = firstHardErrors === 1 && hardFull.length >= 3 && laterFull.length >= 2
+        && hardSkills.length >= 3 && hardContexts.length >= 3;
+    let scoreCap = firstHardErrors >= 2 ? 84.99 : firstHardErrors === 1 && !hardRecovered ? 89 : 100;
     if (!consistency.consistencyResolved) scoreCap = Math.min(scoreCap, 84.99);
     const diverseMedium = mediumFull.length >= 2 && mediumSkills.length >= 2;
     const diverseHard = hardFull.length >= 2 && hardSkills.length >= 2;
-    const threeHard = hardFull.length >= 3 && (hardSkills.length >= 3 || hardContexts.length >= 3);
+    // Distinct skills alone do not demonstrate application in distinct contexts.
+    const threeHard = hardFull.length >= 3 && hardContexts.length >= 3;
+    // An unavailable consistency pair is reported, never silently counted as
+    // verified and never used to penalize an otherwise complete response.
     const strict = diverseMedium && threeHard && hardFull.some((a) => a.transfer) && ![...medium, ...hard].some((a) => a.score === 0) && consistency.consistencyResolved;
     const evidenceCap = !diverseMedium || !diverseHard ? 84.99 : !threeHard ? 89 : strict ? 100 : 94;
     const highEligible = baseKnowledgeConfirmed && diverseMedium && diverseHard && consistency.consistencyResolved && highEvidenceRate >= 70;
     let topicScore = null;
     let dataStatus = answered.length ? 'InsufficientData' : 'NotEvaluated';
-    if (answered.length && !pending && !blockedBySkip) {
+    if (answered.length >= MIN_ANSWERED_PER_TOPIC && !pending && !blockedBySkip) {
         if (highEligible) topicScore = Math.min(clamp(85 + (highEvidenceRate - 70) / 30 * 15, 85, 100), evidenceCap, scoreCap);
         else if (!baseKnowledgeConfirmed && easyRate !== null) topicScore = clamp(easyRate / 70 * 64, 0, 64.99);
         else if (baseKnowledgeConfirmed && mediumRate !== null && mediumRate < 70) topicScore = 65 + mediumRate / 70 * 19;
@@ -80,15 +126,18 @@ export function evaluateTopic(topic, history, { pending = false, blockedBySkip =
         mediumMicroSkillCount: mediumSkills.length, hardMicroSkillCount: hardSkills.length,
         hardContextCount: hardContexts.length, confirmedMicroSkills: unique([...mediumSkills, ...hardSkills]),
         ...consistency, scoreCap, evidenceCap, topicScore, dataStatus, learningRoute, levelLabel,
+        firstHardErrors, hardRecovered,
         answeredCount: answered.length, fullCorrectCount: answered.filter((a) => a.score === 1).length,
-        partialCount: answered.filter((a) => a.score === 0.5).length, incorrectCount: answered.filter((a) => a.score === 0).length,
+        partialCount: answered.filter((a) => a.score > 0 && a.score < 1).length,
+        mixedCount: medium.filter((a) => a.score > 0 && a.score < 0.5).length,
+        incorrectCount: answered.filter((a) => a.score === 0).length,
         skippedCount: all.length - answered.length,
     };
 }
 
 // Decisions are derived from the complete chronological history, so revisiting an answer
 // cannot retain eligibility earned on an obsolete route.
-export function nextStep(topic, history) {
+export function nextStep(topic, history, { bankCapacity = 100 } = {}) {
     const all = history.filter((a) => a.slug === topic.slug);
     const answered = all.filter((a) => !a.skipped);
     const ask = (difficulty, reason, extra = {}) => ({ difficulty, reason, ...extra });
@@ -102,9 +151,13 @@ export function nextStep(topic, history) {
     const firstMedium = medium[0];
     if (firstMedium.score < 1) {
         if (!easy.length) return ask('easy', 'foundation');
-        if (!summary.baseKnowledgeConfirmed) return null;
+        if (!easy.some((answer) => answer.score === 1)) {
+            if (easy.length < 2) return ask('easy', 'foundation-confirmation');
+            return null;
+        }
         if (medium.length < 2) return ask('medium', 'medium-check');
-        if (medium.at(-1).score < 1 && summary.mediumConfirmed < 2) return null;
+        if (!summary.baseKnowledgeConfirmed && medium.length < 3) return ask('medium', 'medium-confirmation');
+        if (!summary.baseKnowledgeConfirmed) return null;
     } else if (!hard.length) return ask('hard', 'high-check');
     if (medium.length < 2) return ask('medium', 'independent-medium');
     if (summary.mediumConfirmed < 2 || summary.mediumMicroSkillCount < 2) {
@@ -117,8 +170,20 @@ export function nextStep(topic, history) {
     if (!summary.consistencyResolved) return ask('hard', 'consistency', { consistencyGroupId: summary.unresolvedGroups[0] });
     if (summary.scoreCap < 85) return null;
     if (summary.hardConfirmed < 2 || summary.hardMicroSkillCount < 2) return ask('hard', 'hard-confirmation');
-    if (summary.scoreCap < 90) return null;
-    if (summary.hardConfirmed < 3 || (summary.hardMicroSkillCount < 3 && summary.hardContextCount < 3)) return ask('hard', 'third-hard');
+    if (summary.scoreCap < 90) {
+        if (summary.firstHardErrors === 1 && hard.length < 4 && bankCapacity >= 94) return ask('hard', 'hard-recovery', { needContext: true });
+        return null;
+    }
+    // No additional Hard can unlock a higher band when the reviewed bank itself
+    // cannot demonstrate three distinct contexts. Do not burden this learner.
+    if (bankCapacity <= 89) return null;
+    const transferConfirmed = hard.some((answer) => answer.score === 1 && answer.transfer);
+    if (summary.hardConfirmed < 3 || summary.hardContextCount < 3 || (bankCapacity >= 100 && !transferConfirmed)) {
+        return ask('hard', 'third-hard', {
+            needContext: summary.hardContextCount < 3,
+            needTransfer: bankCapacity >= 100 && !transferConfirmed,
+        });
+    }
     return null;
 }
 
@@ -131,7 +196,22 @@ export function chooseQuestion(bank, slug, step, used, history = [], previousAtt
     const skills = new Set(current.filter((a) => a.score === 1).map((a) => a.microSkill));
     const contexts = new Set(current.filter((a) => a.score === 1).map((a) => a.context));
     const previous = previousAttempts.flatMap((attempt) => attempt.answers || []);
-    const rank = (q) => (skills.has(q.microSkill) ? 0 : 100) + (contexts.has(q.context) ? 0 : 20) + (step.reason === 'third-hard' && q.transfer ? 10 : 0) - previous.filter((a) => a.templateId === q.templateId).length;
+    const groupCounts = new Map();
+    for (const answer of history.filter((a) => a.slug === slug && !a.skipped && a.consistencyGroupId)) {
+        const group = groupCounts.get(answer.consistencyGroupId) || new Set();
+        group.add(answer.templateId);
+        groupCounts.set(answer.consistencyGroupId, group);
+    }
+    const rank = (q) =>
+        (skills.has(q.microSkill) ? 0 : 100)
+        + (contexts.has(q.context) ? 0 : 20)
+        + (q.difficulty === 'hard' && !q.context.endsWith('/unreviewed') ? 30 : 0)
+        + (step.reason === 'third-hard' && q.transfer ? 10 : 0)
+        + (step.needContext && !contexts.has(q.context) && !q.context.endsWith('/unreviewed') ? 60 : 0)
+        + (step.needTransfer && q.transfer ? 120 : 0)
+        + (q.consistencyGroupId && groupCounts.get(q.consistencyGroupId)?.size === 1 ? 180 : 0)
+        + (q.consistencyGroupId && !groupCounts.has(q.consistencyGroupId) && step.difficulty === 'medium' ? 40 : 0)
+        - previous.filter((a) => a.templateId === q.templateId).length * 250;
     if (!candidates.length) return null;
     const best = Math.max(...candidates.map(rank));
     candidates = candidates.filter((q) => rank(q) === best);
@@ -140,11 +220,14 @@ export function chooseQuestion(bank, slug, step, used, history = [], previousAtt
 
 export function technologyResult(rows) {
     const evaluated = rows.filter((row) => row.dataStatus === 'Evaluated');
+    const complete = rows.length > 0 && evaluated.length === rows.length;
+    const provisionalScore = evaluated.length ? evaluated.reduce((sum, row) => sum + row.topicScore, 0) / evaluated.length : null;
     return {
-        technologyScore: evaluated.length ? evaluated.reduce((sum, row) => sum + row.topicScore, 0) / evaluated.length : null,
+        technologyScore: complete ? provisionalScore : null,
+        provisionalScore,
         technologyCoverage: rows.length ? evaluated.length / rows.length * 100 : 0,
         evaluatedTopics: evaluated.length, totalTopics: rows.length,
-        status: evaluated.length === rows.length ? 'Complete' : 'Incomplete',
+        status: complete ? 'Complete' : 'Incomplete',
     };
 }
 
